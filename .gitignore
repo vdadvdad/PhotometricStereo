@@ -1,0 +1,7 @@
+DiLiGenT-MV/
+DiLiGenT/
+results/
+__pycache__/
+*.pyc
+*.png
+.venv/

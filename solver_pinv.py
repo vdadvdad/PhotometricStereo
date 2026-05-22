@@ -9,9 +9,10 @@ import os
 
 class SolverPInv(SolverAbstract):
     def __init__(self, object_type: str, n: int):
-        self.data = LoadFile().load_file(object_type, n)
-        self.light_directions = LoadFile().load_light_directions(object_type)[:n]
-        self.light_intensities = LoadFile().load_light_intensities(object_type)[:n]
+        loader = LoadFile()
+        self.data = loader.load_file(object_type, n)
+        self.light_directions = loader.load_light_directions(object_type)
+        self.light_intensities = loader.load_light_intensities(object_type)
         self.ground_truth = LoadFile().load_ground_truth_normals(object_type)
         self.mask = LoadFile().load_mask(object_type)
         self.solution = None

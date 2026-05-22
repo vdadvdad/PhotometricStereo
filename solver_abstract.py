@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 import numpy as np
 import matplotlib.pyplot as plt
-import open3d as o3d
+import meshlib as ml
 from scipy.fft import dctn, idctn
 
 class SolverAbstract(ABC):
@@ -75,14 +75,6 @@ class SolverAbstract(ABC):
             plt.imshow(est); plt.axis("off")
         plt.show()
 
-    def show_normal_map_o3d(self) -> None:
-        """Same visualization, but rendered in an Open3D image window."""
-        if self.solution is None:
-            raise ValueError("Call get_surface_normals() first")
-        rgb = self._normal_to_rgb(self.solution)
-        img = o3d.geometry.Image(np.ascontiguousarray(rgb))
-        o3d.visualization.draw_geometries([img])
-
     def save_normal_map(self, path: str = "normal_est.png") -> None:
         """Write the estimated normal map to disk as a PNG."""
         if self.solution is None:
@@ -107,38 +99,5 @@ class SolverAbstract(ABC):
         image.fromarray(gray, mode="L").save(path)
 
     def show_point_cloud(self) -> None:
-        if self.solution is None:
-            raise ValueError("Call get_surface_normals() first")
-        depth = self._integrate_normals()
-        H, W = depth.shape
-        if hasattr(self, "mask"):
-            m = self.mask
-            ys, xs = np.where(m)
-            A = np.stack([xs, ys, np.ones_like(xs)], axis=1).astype(np.float64)
-            coef, *_ = np.linalg.lstsq(A, depth[m], rcond=None)
-            yy, xx = np.mgrid[0:H, 0:W]
-            depth = depth - (coef[0] * xx + coef[1] * yy + coef[2])
-            d_in = depth[m]
-            d_range = d_in.max() - d_in.min()
-            xy_range = max(xs.max() - xs.min(), ys.max() - ys.min())
-            if d_range > 1e-6:
-                depth = depth * (0.5 * xy_range / d_range)
-            depth = depth - depth[m].mean()
-            print(f"[show] mask box: {xs.max()-xs.min()} x {ys.max()-ys.min()} px, "
-                  f"depth span: {depth[m].max()-depth[m].min():.1f}")
-        v, u = np.mgrid[0:H, 0:W]
-        pts = np.stack([u, -v, depth], axis=-1).reshape(-1, 3)
-        nrm = self.solution.reshape(-1, 3)
-        if hasattr(self, "mask"):
-            keep = self.mask.reshape(-1)
-            pts, nrm = pts[keep], nrm[keep]
-        pcd = o3d.geometry.PointCloud()
-        pcd.points  = o3d.utility.Vector3dVector(pts)
-        pcd.normals = o3d.utility.Vector3dVector(nrm)
-        if hasattr(self, "albedo"):
-            a = np.clip(self.albedo / max(self.albedo.max(), 1e-8), 0, 1)
-            a = a.reshape(-1)
-            if hasattr(self, "mask"):
-                a = a[self.mask.reshape(-1)]
-            pcd.colors = o3d.utility.Vector3dVector(np.stack([a, a, a], axis=-1))
-        o3d.visualization.draw_geometries([pcd])
+        # TODO: old version was in open3d, change to meshlib
+        pass

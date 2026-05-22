@@ -3,7 +3,7 @@ import os
 import scipy.io as sio
 import PIL.Image as image
 import random
-from mesh_to_depth import mesh_to_depth
+from mesh_to_depth import MeshToDepth
 
 
 class LoadFile:
@@ -11,35 +11,71 @@ class LoadFile:
 
     MV_ROOT = "DiLiGenT-MV/mvpmsData"
 
+    def __init__(self, seed: int = 42):
+        self.seed = seed
+        self.image_indices: np.ndarray | None = None
+
     def _mv_view_path(self, name: str, view: int = 1) -> str:
         return f"{self.MV_ROOT}/{name}PNG/view_{view:02d}"
 
+    def sample_indices(self, n: int) -> np.ndarray:
+        """Pick *n* light/image indices in [1, 95] (reproducible with ``self.seed``)."""
+        rng = random.Random(self.seed)
+        indices = np.array(rng.sample(range(1, 96), n), dtype=np.int64)
+        self.image_indices = indices
+        return indices
+
     def load_file(self, name: str, n: int = 5, view: int = 1) -> np.ndarray:
-        """Load the first *n* photometric images for a DiLiGenT-MV view."""
+        """Load photometric images; row *k* uses light/image index ``image_indices[k]``."""
         data_path = self._mv_view_path(name, view)
         if not os.path.exists(data_path):
             raise FileNotFoundError(f"Data path {data_path} not found")
-        if not os.path.exists(f"{data_path}/{(n):03d}.png"):
-            raise FileNotFoundError(f"File {data_path}/{(n):03d}.png not found")
+
+        indices = self.sample_indices(n)
+        #print("Image indices:", indices.tolist())
+
         data = []
-        random.seed(42)
-        image_sample = random.sample(list(range(1, 96)), n)
-        for i in image_sample:
-            file_path = f"{data_path}/{i:03d}.png"
+        for i in indices:
+            file_path = f"{data_path}/{int(i):03d}.png"
+            if not os.path.exists(file_path):
+                raise FileNotFoundError(f"File {file_path} not found")
             data.append(np.asarray(image.open(file_path), dtype=np.float64))
         return np.array(data)
 
-    def load_light_intensities(self, name: str, view: int = 1) -> np.ndarray:
+    def load_light_intensities(
+        self, name: str, view: int = 1, indices: np.ndarray | None = None
+    ) -> np.ndarray:
         path = f"{self._mv_view_path(name, view)}/light_intensities.txt"
         if not os.path.exists(path):
             raise FileNotFoundError(f"Light intensities not found: {path}")
-        return np.loadtxt(path)
+        all_li = np.loadtxt(path)
+        idx = self._resolve_indices(indices, all_li.shape[0])
+        return np.asarray(all_li[idx - 1], dtype=np.float64)
 
-    def load_light_directions(self, name: str, view: int = 1) -> np.ndarray:
+    def load_light_directions(
+        self, name: str, view: int = 1, indices: np.ndarray | None = None
+    ) -> np.ndarray:
         path = f"{self._mv_view_path(name, view)}/light_directions.txt"
         if not os.path.exists(path):
             raise FileNotFoundError(f"Light directions not found: {path}")
-        return np.loadtxt(path)
+        all_ld = np.loadtxt(path)
+        idx = self._resolve_indices(indices, all_ld.shape[0])
+        return np.asarray(all_ld[idx - 1], dtype=np.float64)
+
+    def _resolve_indices(
+        self, indices: np.ndarray | None, n_lights: int
+    ) -> np.ndarray:
+        if indices is not None:
+            idx = np.asarray(indices, dtype=np.int64)
+        elif self.image_indices is not None:
+            idx = self.image_indices
+        else:
+            raise ValueError(
+                "Call load_file() first or pass indices so lights match images"
+            )
+        if np.any(idx < 1) or np.any(idx > n_lights):
+            raise ValueError(f"Light indices out of range 1..{n_lights}: {idx}")
+        return idx
 
     def load_mask(self, name: str, view: int = 1) -> np.ndarray:
         path = f"{self._mv_view_path(name, view)}/mask.png"
@@ -97,7 +133,7 @@ class LoadFile:
     ) -> np.ndarray:
         mesh = self._resolve_mesh_path(name, view, mesh_path)
         mask = f"{self._mv_view_path(name, view)}/mask.png"
-        return mesh_to_depth(mesh, mask_path=mask)
+        return MeshToDepth(mesh, mask_path=mask).get_depth()
 
     # ----------------------------- getters -----------------------------
 
@@ -117,9 +153,12 @@ class LoadFile:
 if __name__ == "__main__":
     lf = LoadFile()
     name, view = "bear", 1
-    images = lf.load_file(name, n=5, view=view)
+    images = lf.load_file(name, n=10, view=view)
+    li = lf.load_light_intensities(name, view=view)
+    ld = lf.load_light_directions(name, view=view)
     depth = lf.load_ground_truth(name, view=view)
     normals = lf.load_ground_truth_normals(name, view=view)
     mask = lf.load_mask(name, view=view)
-    print(f"images {images.shape}, depth {depth.shape}, normals {normals.shape}")
+    print(f"images {images.shape}, lights {ld.shape}, intensities {li.shape}")
+    print(f"depth {depth.shape}, normals {normals.shape}")
     print(f"depth valid pixels {np.isfinite(depth).sum()}, mask pixels {mask.sum()}")

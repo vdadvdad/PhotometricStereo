@@ -1,6 +1,5 @@
 import numpy as np
-from meshlib import mrmeshpy as mm
-from meshlib import mrviewerpy as mv
+import trimesh
 from PIL import Image
 import matplotlib.pyplot as plt
 
@@ -29,7 +28,8 @@ class MeshToDepth:
         self.mask_path = mask_path
         self.depth: np.ndarray | None = None
 
-        mesh = mm.loadPly(mesh_path)
+        mesh = trimesh.load(mesh_path, force="mesh", process=False)
+        mesh.vertices -= mesh.vertices.mean(axis=0) # center at origin
         self._mesh = mesh
 
     def get_depth(self) -> np.ndarray:
@@ -38,19 +38,23 @@ class MeshToDepth:
         return self.depth
 
     def _orthographic_raycast(
-        self, mesh: mm.Mesh
+        self, mesh: trimesh.Trimesh
     ) -> np.ndarray:
-        """Cast one ray per pixel along -Z"""
+        """Cast one ray per pixel along -Z (trimesh expects origins + directions)."""
         H, W = self.height, self.width
         depth = np.full((H, W), np.nan, dtype=np.float64)
-        for i in range(H):
-            for j in range(W):
-                ray = mm.Line3f(mm.Vector3f(j, i, 0), mm.Vector3f(0, 0, -1))
-                hit = mm.rayMeshIntersect(mesh, ray)
-                if hit:
-                    depth[i, j] = hit.dist
-        return depth
-
+        rays_unf = np.stack(np.meshgrid(np.linspace(0, W, W), np.linspace(0, H, H)), axis=-1)
+        rays_unf = rays_unf.reshape(-1, 2)
+        rays_unf = np.concatenate([rays_unf, np.zeros((rays_unf.shape[0], 1))], axis=-1)
+        #rays_unf = np.concatenate([rays_unf, np.ones((rays_unf.shape[0], 1))], axis=-1)
+        rays_unf = rays_unf.reshape(H * W, 3)
+        #rays = np.delete(rays_unf, 3, axis=1)
+        rays = rays_unf
+        rays = rays / np.linalg.norm(rays, axis=-1, keepdims=True)
+        ray_directions = np.tile([0.0, 0.0, -1.0], (self.height * self.width, 1)) 
+        hits = mesh.ray.intersects_location(rays, ray_directions)
+        depth[hits['hits']] = hits['t_hit']
+        return depth[..., 2]
 
 if __name__ == "__main__":
     import argparse

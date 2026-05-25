@@ -5,9 +5,14 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "loguru>=0.7.3",
     "matplotlib>=3.10.9",
     "meshlib>=3.1.2.192",
     "numpy>=2.4.6",
+    "opencv-python>=4.13.0.92",
     "pillow>=12.2.0",
+    "rtree>=1.4.1",
+    "scikit-learn>=1.8.0",
     "scipy>=1.17.1",
+    "trimesh>=4.12.2",
 ]

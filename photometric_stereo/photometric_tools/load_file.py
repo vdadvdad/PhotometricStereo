@@ -3,7 +3,7 @@ import os
 import scipy.io as sio
 import PIL.Image as image
 import random
-from mesh_to_depth import MeshToDepth
+from photometric_stereo.photometric_tools.mesh_to_depth import MeshToDepth
 
 
 class LoadFile:

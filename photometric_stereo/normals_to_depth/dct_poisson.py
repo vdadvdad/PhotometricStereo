@@ -15,7 +15,7 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.fft import dctn, idctn
 import matplotlib.pyplot as plt
-from load_file import LoadFile
+from photometric_stereo.photometric_tools import LoadFile
 
 
 def _normals_to_gradients(normals: NDArray, mask: NDArray) -> tuple[NDArray, NDArray]:

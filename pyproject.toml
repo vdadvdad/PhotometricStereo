@@ -15,6 +15,7 @@ dependencies = [
     "scikit-learn>=1.8.0",
     "scipy>=1.17.1",
     "trimesh>=4.12.2",
+    "zombie",
 ]
 [build-system]
 requires = ["hatchling >= 1.26"]
@@ -22,3 +23,11 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["photometric_stereo"]
+
+[tool.uv.workspace]
+members = [
+    "zombie",
+]
+
+[tool.uv.sources]
+zombie = { workspace = true, editable = true }

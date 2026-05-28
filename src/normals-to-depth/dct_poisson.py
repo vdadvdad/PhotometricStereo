@@ -53,7 +53,8 @@ def _normals_to_gradients(normals: NDArray, mask: NDArray) -> tuple[NDArray, NDA
     p = np.where(mask, -n_x * n_z / denom, 0.0)  # dz/du (horizontal)
     q = np.where(mask, n_y * n_z / denom, 0.0)   # dz/dv (vertical, sign-flipped)
     return p, q
-
+#pybindings
+#"zombie" library
 
 def _poisson_dct(p: NDArray, q: NDArray) -> NDArray:
     f"""

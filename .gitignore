@@ -7,3 +7,6 @@ __pycache__/
 .venv/
 zombie/
 geometry/
+wost-simple/
+source_values*
+solutions/

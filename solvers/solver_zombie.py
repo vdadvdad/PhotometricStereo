@@ -5,6 +5,8 @@ import os
 import cv2
 import matplotlib.pyplot as plt
 from PIL import Image
+from scipy.ndimage import map_coordinates
+import trimesh
 
 class SolverZombie:
     def __init__(self, object_type: str, n: int):
@@ -25,11 +27,54 @@ class SolverZombie:
         self.solver_type = None
         self.solver_config = None
         self.output_config = None
-        self.source_value_file = "zombie/demo/model_problems/engine/data/source_value.png"
+        #self.source_value_file = "zombie/demo/model_problems/engine/data/source_value.png"
+        self.source_value_file = "source_values.png"
         self.normal_to_grayscale(self.ground_truth)
-        self.absorbing_boundary_value_file = "normal_grayscale.png"
-        self.reflecting_boundary_value_file = f"DiLiGenT-MV/mvpmsData/{object_type}PNG/view_01/mask_inv.png"
-        self.is_reflecting_boundary_file = "normal_grayscale.png"
+        self.compute_source_png()
+        self.absorbing_boundary_value_file = "empty.png"
+        self.reflecting_boundary_value_file = "empty.png"
+        self.is_reflecting_boundary_file = "white.png"
+    
+    def _source_meta_path(self, image_file: str) -> str:
+        base, _ = os.path.splitext(image_file)
+        return f"{base}.meta.npz"
+
+    def _compute_divergence(self, p: np.ndarray, q: np.ndarray) -> np.ndarray:
+        """Backward finite-difference divergence, matching dct_poisson."""
+        div = np.zeros_like(p)
+        div[:, 0] = p[:, 0]
+        div[:, 1:] += p[:, 1:] - p[:, :-1]
+        div[0, :] += q[0, :]
+        div[1:, :] += q[1:, :] - q[:-1, :]
+        return div
+
+    def _save_offset_encoded_source(self, div: np.ndarray, mask: np.ndarray, image_file: str) -> None:
+        """Save div(p, q) as uint8 PNG with min/max sidecar for lossless decode."""
+        div = np.where(mask, div, 0.0)
+        foreground = div[mask]
+        min_v = float(foreground.min())
+        max_v = float(foreground.max())
+        if max_v == min_v:
+            max_v = min_v + 1.0
+
+        encoded = np.zeros(div.shape, dtype=np.uint8)
+        encoded[mask] = np.round(
+            (div[mask] - min_v) / (max_v - min_v) * 255.0
+        ).astype(np.uint8)
+
+        Image.fromarray(encoded).save(image_file)
+        np.savez(self._source_meta_path(image_file), min=min_v, max=max_v, mask=mask)
+
+    def compute_source_png(self):
+        """Computes the source PNG from the ground truth normals.
+        The source is div(p, q), or f (right side) in the PDE.
+        Values are offset-encoded to uint8 with a .meta.npz sidecar so signed
+        divergence is preserved through load_image_buffer.
+        """
+        p, q = self._normals_to_gradients(self.ground_truth, self.mask)
+        div = self._compute_divergence(p, q)
+        self._div_field = div
+        self._save_offset_encoded_source(div, self.mask, self.source_value_file)
 
     def normal_to_grayscale(self, normals: np.ndarray) -> np.ndarray:
         """Converts surface normals to grayscale image.
@@ -68,7 +113,7 @@ class SolverZombie:
         return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
 
     def _mask_to_obj(self, mask: np.ndarray, obj_path: str) -> str:
-        binary = (mask > 127).astype(np.uint8)
+        binary = (mask > 30).astype(np.uint8)
 
         # RETR_CCOMP gives a 2-level hierarchy: outer contours and their holes.
         contours, hierarchy = cv2.findContours(binary, cv2.RETR_CCOMP,
@@ -123,6 +168,61 @@ class SolverZombie:
     def get_surface_normals(self) -> np.ndarray:
         self.normals = self.ground_truth
 
+    def _compute_normalize_params(self) -> tuple[np.ndarray, float]:
+        """Match zombie.Utils.normalize: center mesh, scale to unit radius."""
+        raw = []
+        with open(self.geometry) as obj_file:
+            for line in obj_file:
+                if line.startswith("v "):
+                    parts = line.split()
+                    raw.append([float(parts[1]), float(parts[2])])
+        raw = np.asarray(raw, dtype=np.float64)
+        cm = raw.mean(axis=0)
+        radius = float(np.max(np.linalg.norm(raw - cm, axis=1)))
+        if radius == 0.0:
+            radius = 1.0
+        return cm, radius
+
+    def _world_to_image_coords(self, world: np.ndarray) -> tuple[float, float]:
+        """Map normalized domain coordinates back to image (row, col)."""
+        raw = world * self._normalize_radius + self._normalize_cm
+        h = self.mask.shape[0]
+        return (h - 1) - raw[1], raw[0]
+
+    def _point_in_mask(self, world: np.ndarray) -> bool:
+        row, col = self._world_to_image_coords(world)
+        h, w = self.mask.shape
+        if row < 0.0 or col < 0.0 or row >= h - 1 or col >= w - 1:
+            return False
+        return bool(self.mask[int(row), int(col)])
+
+    def _build_bbox_aligned_source_buffer(self, div: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Resample div(p, q) so dense-grid texels match normalized domain coordinates."""
+        h, w = div.shape
+        bmin = np.asarray(self.bounding_box[0], dtype=np.float64)
+        bmax = np.asarray(self.bounding_box[1], dtype=np.float64)
+        extent = bmax - bmin
+
+        rows = np.arange(h, dtype=np.float64)
+        cols = np.arange(w, dtype=np.float64)
+        ii, jj = np.meshgrid(rows, cols, indexing="ij")
+        world_x = bmin[0] + (ii + 0.5) / h * extent[0]
+        world_y = bmin[1] + (jj + 0.5) / w * extent[1]
+
+        raw_x = world_x * self._normalize_radius + self._normalize_cm[0]
+        raw_y = world_y * self._normalize_radius + self._normalize_cm[1]
+        img_row = (h - 1) - raw_y
+        img_col = raw_x
+
+        sampled = map_coordinates(div, [img_row, img_col], order=1, mode="constant", cval=0.0)
+        sampled_mask = map_coordinates(
+            mask.astype(np.float64), [img_row, img_col], order=0, mode="constant", cval=0.0
+        ) > 0.5
+        sampled = np.where(sampled_mask, sampled, 0.0)
+
+        image_shape = np.array([h, w], dtype=np.int32)
+        return sampled.flatten().astype(np.float32), image_shape
+
     def load_boundary_mesh(self):
         """Loads the boundary mesh from the .obj file and processes it.
 
@@ -133,6 +233,7 @@ class SolverZombie:
             tuple[zombie.FloatNList, zombie.IntNList, zombie.BoundingBox]: positions, indices, and bounding box.
         """
         obj_file = self.geometry
+        self._normalize_cm, self._normalize_radius = self._compute_normalize_params()
 
         # load obj file, and optionally normalize and flip mesh orientation
         positions = zombie.FloatNList(dim=2)
@@ -149,20 +250,33 @@ class SolverZombie:
     def load_image_buffer(self, image_file: str) -> tuple[np.ndarray, np.ndarray]:
         """Loads the image buffer from the file.
 
+        PNGs with a sibling ``.meta.npz`` (min, max, mask) are decoded from
+        offset encoding back to physical source values; other images are scaled
+        to [0, 1] by dividing uint8 values by 255.
+
         Args:
             image_file: path to the image file.
 
         Returns:
             tuple[np.ndarray, np.ndarray]: image buffer and shape.
         """
-        # load image and convert to the expected channel layout
         image = Image.open(image_file)
-        image = image.transpose(Image.Transpose.TRANSPOSE)
         image_shape = np.array([image.height, image.width], dtype=np.int32)
-        image = image.convert("L")
-        image = np.array(image).flatten().astype(np.float32) / 255.0
+        pixels = np.array(image.convert("L"), dtype=np.float32)
 
-        return image, image_shape
+        meta_file = self._source_meta_path(image_file)
+        if os.path.exists(meta_file):
+            meta = np.load(meta_file)
+            min_v = float(meta["min"])
+            max_v = float(meta["max"])
+            mask = meta["mask"].astype(bool)
+            decoded = pixels / 255.0 * (max_v - min_v) + min_v
+            decoded[~mask] = 0.0
+            buffer = decoded.flatten().astype(np.float32)
+        else:
+            buffer = (pixels.flatten() / 255.0).astype(np.float32)
+
+        return buffer, image_shape
     
     def setup_pde(self) -> zombie.Core.PDE_float_2d:
         """Sets up the PDE for the problem.
@@ -182,8 +296,14 @@ class SolverZombie:
             Core.PDE_float_2d: the PDE.
         """
         # load the model problem configuration
-        source_value_buffer, source_value_shape =\
-            self.load_image_buffer(self.source_value_file)
+        if hasattr(self, "_div_field"):
+            div = self._div_field
+        else:
+            source_value_buffer, _ = self.load_image_buffer(self.source_value_file)
+            div = source_value_buffer.reshape(self.mask.shape)
+        source_value_buffer, source_value_shape = self._build_bbox_aligned_source_buffer(
+            div, self.mask
+        )
         absorbing_boundary_value_buffer, absorbing_boundary_value_shape =\
             self.load_image_buffer(self.absorbing_boundary_value_file)
         reflecting_boundary_value_buffer, reflecting_boundary_value_shape =\
@@ -246,20 +366,29 @@ class SolverZombie:
                             reflecting_boundary_positions, reflecting_boundary_indices,
                             min_robin_coeff_values, max_robin_coeff_values,
                             are_robin_conditions_pure_neumann, solve_double_sided):
-        # load the model problem configuration
-        domain_is_watertight = True
         use_sdf_for_absorbing_boundary = False
         sdf_grid_resolution = 128
 
-        # create the geometric queries object
+        # Pure-Neumann: no Dirichlet segments. WoSt needs silhouette distance (not bbox
+        # distance) for star radii. Register the reflecting mesh on the Dirichlet handler
+        # for distance queries only; keep ignoreAbsorbingBoundaryContribution=True.
+        # The duplicate mesh breaks watertight parity ray tests, so disable those here.
+        pure_neumann = len(reflecting_boundary_indices) > 0 and len(absorbing_boundary_indices) == 0
+        domain_is_watertight = not pure_neumann
+
         domain_min = bounding_box[0]
         domain_max = bounding_box[1]
         geometric_queries = zombie.Core.GeometricQueries(domain_is_watertight, domain_min, domain_max, dim=2)
 
-        # use an absorbing boundary handler to populate geometric queries for the absorbing boundary
+        dist_query_positions = absorbing_boundary_positions
+        dist_query_indices = absorbing_boundary_indices
+        if pure_neumann:
+            dist_query_positions = reflecting_boundary_positions
+            dist_query_indices = reflecting_boundary_indices
+
         dirichlet_boundary_handler = zombie.Utils.FcpwDirichletBoundaryHandler(dim=2)
-        dirichlet_boundary_handler.build_acceleration_structure(absorbing_boundary_positions,
-                                                                absorbing_boundary_indices)
+        dirichlet_boundary_handler.build_acceleration_structure(dist_query_positions,
+                                                                dist_query_indices)
         zombie.Utils.populate_geometric_queries_for_dirichlet_boundary(dirichlet_boundary_handler,
                                                                     geometric_queries, dim=2)
 
@@ -333,8 +462,7 @@ class SolverZombie:
 
         for i in range(len(self.solve_locations)):
             pt = self.solve_locations[i]
-            inside_domain = geometric_queries.inside_domain(pt)
-            in_valid_solve_region = inside_domain
+            in_valid_solve_region = self._point_in_mask(pt)
 
             distance_info[i] = (in_valid_solve_region,
                                 dist_to_absorbing_boundary[i],
@@ -470,7 +598,10 @@ class SolverZombie:
 
                 if in_valid_solve_region and dist_to_boundary > boundary_dist_mask:
                     grid_values[j][i] = values[index]
-
+                else:
+                    grid_values[j][i] = np.nan
+        
+        grid_values = grid_values[::-1, :]
         return grid_values
 
     def save_image_buffer(self, image_file, image_buffer):
@@ -496,15 +627,31 @@ class SolverZombie:
         if output_directory:
             os.makedirs(output_directory, exist_ok=True)
 
-        # save image
-        image = np.clip(image_buffer, 0.0, 1.0)
-        output_image = (image * 255.0).astype(np.uint8)
+        # save image (min-max normalize valid pixels; MC depths are not in [0, 1])
+        valid = np.isfinite(image_buffer)
+        if np.any(valid):
+            vmin = float(np.nanmin(image_buffer))
+            vmax = float(np.nanmax(image_buffer))
+            if vmax > vmin:
+                image = (image_buffer - vmin) / (vmax - vmin)
+            else:
+                image = np.zeros_like(image_buffer)
+            image = np.where(valid, image, 0.0)
+        else:
+            image = np.zeros_like(image_buffer)
+        output_image = (np.clip(image, 0.0, 1.0) * 255.0).astype(np.uint8)
         output_image = Image.fromarray(output_image)
         output_image.save(image_file)
 
         # save colormapped image
         if save_colormapped:
-            image = np.clip((image_buffer - colormap_min_val) / (colormap_max_val - colormap_min_val), 0.0, 1.0)
+            if np.any(valid):
+                cmap_min = vmin if vmax > vmin else 0.0
+                cmap_max = vmax if vmax > vmin else 1.0
+            else:
+                cmap_min = colormap_min_val
+                cmap_max = colormap_max_val
+            image = np.clip((image_buffer - cmap_min) / (cmap_max - cmap_min), 0.0, 1.0)
             cmap = plt.get_cmap(colormap)
             colormapped_image = cmap(image, bytes=True)
             colormapped_image = np.clip(colormapped_image[:, :, :3].astype(np.uint8), 0, 255)
@@ -545,8 +692,9 @@ class SolverZombie:
 
         # set up the geometric queries for the absorbing and reflecting boundary
         solve_double_sided = False
-        self.geometric_queries, sdf_grid_for_absorbing_boundary,\
-            absorbing_boundary_handler, reflecting_boundary_handler =\
+        # Handlers must outlive geometric_queries; their BVH backs the distance callbacks.
+        self.geometric_queries, self.sdf_grid_for_absorbing_boundary,\
+            self.absorbing_boundary_handler, self.reflecting_boundary_handler =\
                 self.setup_geometric_queries(self.bounding_box,
                                         absorbing_boundary_positions, absorbing_boundary_indices,
                                         reflecting_boundary_positions, reflecting_boundary_indices,
@@ -570,15 +718,15 @@ class SolverZombie:
         # run the solver
         self.solver_type = "wost" # walk on stars
         self.solver_config = {
-            "nWalks": 128,
+            "nWalks": 16384, #128 by default
             "maxWalkLength": 1024,
             "epsilonShellForAbsorbingBoundary": 1e-3,
             "epsilonShellForReflectingBoundary": 1e-3,
             "russianRouletteThreshold": 0.99,
             "splittingThreshold": 1.5,
-            "ignoreAbsorbingBoundaryContribution": False,
-            "ignoreReflectingBoundaryContribution": True,
-            "ignoreSourceContribution": True
+            "ignoreAbsorbingBoundaryContribution": True,
+            "ignoreReflectingBoundaryContribution": False,
+            "ignoreSourceContribution": False
         }
         solution = self.run_solver()
         
@@ -586,8 +734,75 @@ class SolverZombie:
         grid_values = self.create_grid_values(solution)
         solution_file = self.output_config["solutionFile"]
         self.save_image_buffer(solution_file, grid_values)
+        self.depth_to_trimesh(grid_values)
 
         return solution
+
+    def _prepare_depth_for_mesh(
+        self,
+        depth: np.ndarray,
+        mask: np.ndarray | None = None,
+        xy_scale: float = 0.5,
+    ) -> np.ndarray:
+        """Remove gauge freedom and scale Z so relief is visible in 3D.
+
+        Poisson / walk-on-stars height is only defined up to an additive constant
+        and linear tilt; values also sit in normalized PDE units (~1e-2) while
+        mesh XY uses pixel indices (~1e2). Without scaling, Z looks flat.
+        """
+        out = depth.astype(np.float64, copy=True)
+        if mask is None:
+            mask = np.isfinite(out)
+        else:
+            mask = mask & np.isfinite(out)
+        if not np.any(mask):
+            return out
+
+        rows, cols = np.where(mask)
+        plane_coef, *_ = np.linalg.lstsq(
+            np.stack([cols, rows, np.ones_like(cols)], axis=1),
+            out[mask],
+            rcond=None,
+        )
+        rr, cc = np.mgrid[0 : out.shape[0], 0 : out.shape[1]]
+        out = out - (plane_coef[0] * cc + plane_coef[1] * rr + plane_coef[2])
+
+        z_span = out[mask].max() - out[mask].min()
+        xy_span = max(cols.max() - cols.min(), rows.max() - rows.min())
+        if z_span > 1e-6 and xy_span > 0:
+            out = out * (xy_scale * xy_span / z_span)
+        out = out - out[mask].mean()
+        return np.where(mask, out, np.nan)
+
+    def depth_to_trimesh(
+        self,
+        depth: np.ndarray,
+        mask: np.ndarray | None = None,
+        scale_for_display: bool = True,
+    ) -> trimesh.Trimesh:
+        if scale_for_display:
+            depth = self._prepare_depth_for_mesh(depth, mask=mask)
+        H, W = depth.shape
+        mask = np.isfinite(depth) if mask is None else (mask & np.isfinite(depth))
+        u, v = np.meshgrid(np.arange(W), np.arange(H))
+        z = depth
+        # map each pixel to a vertex index (-1 = invalid)
+        vert_idx = np.full((H, W), -1, dtype=np.int64)
+        flat = mask.ravel()
+        vert_idx.ravel()[flat] = np.arange(flat.sum())
+        vertices = np.stack([u[mask], -v[mask], z[mask]], axis=1)
+        faces = []
+        for i in range(H - 1):
+            for j in range(W - 1):
+                a, b, c, d = vert_idx[i, j], vert_idx[i, j + 1], vert_idx[i + 1, j], vert_idx[i + 1, j + 1]
+                if min(a, b, c, d) >= 0:
+                    faces.append([a, b, c])
+                    faces.append([b, d, c])
+        t = trimesh.Trimesh(vertices=vertices, faces=np.asarray(faces), process=False)
+        out_path = f"solutions/{self.object_type}/wost.ply"
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        t.export(out_path)
+        return t
 
 
     def _normals_to_gradients(self, normals: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -628,6 +843,6 @@ class SolverZombie:
 
 
 if __name__ == "__main__":
-    solver = SolverZombie("bear", 1)
+    solver = SolverZombie("pot2", 1)
     solver.get_surface_normals()
     solver.zombie_pipeline()

@@ -1,3 +1,6 @@
 [submodule "zombie"]
 	path = zombie
 	url = https://github.com/rohan-sawhney/zombie
+[submodule "wost-simple"]
+	path = wost-simple
+	url = https://github.com/GeometryCollective/wost-simple

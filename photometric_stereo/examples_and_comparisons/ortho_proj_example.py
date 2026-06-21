@@ -8,6 +8,8 @@ import numpy as np
 from numpy.typing import NDArray
 from loguru import logger
 import trimesh
+import matplotlib.pyplot as plt
+from photometric_stereo.photometric_tools.mesh_from_solution import MeshFromSolution
 
 
 def rasterize_stl(
@@ -134,3 +136,10 @@ def rasterize_stl(
 
     logger.info(f"Foreground pixels: {mask.sum():,}")
     return gt_normals, gt_depth, mask, world_x, world_y
+
+
+if __name__ == "__main__":
+    normals, depth, mask, world_x, world_y = rasterize_stl("quindrant.obj")
+    MeshFromSolution("quindrant").save_mesh(
+        depth=depth, mask=mask, name="quindrant_real.ply"
+    )

@@ -6,7 +6,9 @@ import cv2
 import matplotlib.pyplot as plt
 from PIL import Image
 from scipy.ndimage import map_coordinates
+from scipy.signal import savgol_filter
 import trimesh
+from photometric_stereo.photometric_tools.mesh_from_solution import MeshFromSolution
 
 class SolverZombie:
     def __init__(self, object_type: str, n: int):
@@ -27,6 +29,9 @@ class SolverZombie:
         self.solver_type = None
         self.solver_config = None
         self.output_config = None
+        self.sample_statistics = None
+        self.variance_map = None
+        self.denoised_grid_values = None
         #self.source_value_file = "zombie/demo/model_problems/engine/data/source_value.png"
         self.source_value_file = "source_values.png"
         self.normal_to_grayscale(self.ground_truth)
@@ -168,6 +173,38 @@ class SolverZombie:
     def get_surface_normals(self) -> np.ndarray:
         self.normals = self.ground_truth
 
+    def load_custom_mesh(self, file_path: str, object_type: str | None = None) -> np.ndarray:
+        """Rasterize a mesh and wire all zombie inputs to that object.
+
+        Updates normals, mask, boundary geometry (.obj contour), and the PDE
+        source div(p, q). Must be called before zombie_pipeline / bvc_pipeline
+        when not using a DiLiGenT object from __init__.
+        """
+        from photometric_stereo.examples_and_comparisons.ortho_proj_example import rasterize_stl
+
+        normals, depth, mask, world_x, world_y = rasterize_stl(file_path)
+        if object_type is None:
+            object_type = os.path.splitext(os.path.basename(file_path))[0]
+
+        self.object_type = object_type
+        self.ground_truth = normals
+        self.normals = normals
+        self.mask = mask
+        self._raster_depth = depth
+        self._world_x = world_x
+        self._world_y = world_y
+
+        obj_path = f"geometry/{object_type}.obj"
+        self._mask_to_obj(mask.astype(np.uint8) * 255, obj_path)
+        self.geometry = obj_path
+        self.compute_source_png()
+        return normals
+
+    def _grid_res(self) -> int:
+        if self.output_config and "gridRes" in self.output_config:
+            return int(self.output_config["gridRes"])
+        return 256
+
     def _compute_normalize_params(self) -> tuple[np.ndarray, float]:
         """Match zombie.Utils.normalize: center mesh, scale to unit radius."""
         raw = []
@@ -222,6 +259,39 @@ class SolverZombie:
 
         image_shape = np.array([h, w], dtype=np.int32)
         return sampled.flatten().astype(np.float32), image_shape
+
+    def _build_bbox_aligned_mask_buffer(self) -> tuple[np.ndarray, np.ndarray]:
+        """Resample foreground mask to the bbox-aligned dense grid."""
+        h, w = self.mask.shape
+        bmin = np.asarray(self.bounding_box[0], dtype=np.float64)
+        bmax = np.asarray(self.bounding_box[1], dtype=np.float64)
+        extent = bmax - bmin
+
+        rows = np.arange(h, dtype=np.float64)
+        cols = np.arange(w, dtype=np.float64)
+        ii, jj = np.meshgrid(rows, cols, indexing="ij")
+        world_x = bmin[0] + (ii + 0.5) / h * extent[0]
+        world_y = bmin[1] + (jj + 0.5) / w * extent[1]
+
+        raw_x = world_x * self._normalize_radius + self._normalize_cm[0]
+        raw_y = world_y * self._normalize_radius + self._normalize_cm[1]
+        img_row = (h - 1) - raw_y
+        img_col = raw_x
+
+        sampled_mask = map_coordinates(
+            self.mask.astype(np.float64), [img_row, img_col], order=0, mode="constant", cval=0.0
+        ) > 0.5
+
+        image_shape = np.array([h, w], dtype=np.int32)
+        return sampled_mask.flatten().astype(np.bool_), image_shape
+
+    def _mask_domain_volume(self) -> float:
+        """Foreground area in normalized domain coordinates (matches ``_point_in_mask``)."""
+        bmin = np.asarray(self.geometric_queries.domain_min, dtype=np.float64)
+        bmax = np.asarray(self.geometric_queries.domain_max, dtype=np.float64)
+        extent = bmax - bmin
+        h, w = self.mask.shape
+        return float(self.mask.sum()) / (h * w) * extent[0] * extent[1]
 
     def load_boundary_mesh(self):
         """Loads the boundary mesh from the .obj file and processes it.
@@ -435,7 +505,7 @@ class SolverZombie:
                 dirichlet_boundary_handler, robin_boundary_handler
         
     def create_grid_points(self):
-        grid_res = 256
+        grid_res = self._grid_res()
         grid_min = self.bounding_box[0]
         grid_max = self.bounding_box[1]
         grid_points = np.zeros((grid_res * grid_res, 2))
@@ -566,6 +636,159 @@ class SolverZombie:
             solution[i] = sample_statistics[i].get_estimated_solution()
 
         return solution
+
+    def get_variance_from_sample_points(self, sample_statistics) -> np.ndarray:
+        """Per-grid-point WoSt solution variance (MC sample variance across walks)."""
+        variance = np.zeros(len(sample_statistics), dtype=np.float64)
+        for i in range(len(sample_statistics)):
+            variance[i] = sample_statistics[i].get_estimated_solution_variance()
+        return variance
+
+    def build_variance_map(self, sample_statistics=None) -> np.ndarray:
+        """Map per-point variance to a 2D grid; stores result in ``self.variance_map``."""
+        if sample_statistics is None:
+            sample_statistics = self.sample_statistics
+        if sample_statistics is None:
+            raise ValueError("No sample statistics available; run WoSt first.")
+        if self.distance_info is None:
+            raise ValueError("distance_info is not set; create grid points first.")
+
+        variance = self.get_variance_from_sample_points(sample_statistics)
+        self.variance_map = self.create_grid_values(variance)
+        return self.variance_map
+
+    def _savgol_filter_2d(
+        self,
+        grid_values: np.ndarray,
+        window_length: int,
+        polyorder: int,
+    ) -> np.ndarray:
+        """Separable Savitzky-Golay filter; invalid pixels are filled for filtering then restored."""
+        valid = np.isfinite(grid_values)
+        if not np.any(valid):
+            return grid_values.copy()
+
+        window_length = int(window_length)
+        if window_length % 2 == 0:
+            window_length += 1
+        max_window = min(grid_values.shape)
+        if window_length > max_window:
+            window_length = max_window if max_window % 2 == 1 else max_window - 1
+        if window_length <= polyorder:
+            return grid_values.copy()
+
+        filled = grid_values.astype(np.float64, copy=True)
+        filled[~valid] = np.nanmean(filled[valid])
+
+        smoothed = savgol_filter(filled, window_length, polyorder, axis=0, mode="nearest")
+        smoothed = savgol_filter(smoothed, window_length, polyorder, axis=1, mode="nearest")
+        smoothed[~valid] = np.nan
+        return smoothed
+
+    def _savgol_blend_map(
+        self,
+        variance_map: np.ndarray,
+        valid: np.ndarray,
+    ) -> np.ndarray:
+        """Build a per-pixel Savitzky-Golay blend weight from variance and walk count."""
+        cfg = self.output_config or {}
+        n_walks = int((self.solver_config or {}).get("nWalks", 4096))
+        walk_ref = float(cfg.get("savgolWalkReference", 8192))
+
+        # MC variance ~ 1/N: allow more filtering as walks increase, cap it at low walks.
+        global_strength = np.sqrt(n_walks / walk_ref)
+        global_strength = np.clip(
+            global_strength,
+            float(cfg.get("savgolMinGlobalStrength", 0.15)),
+            float(cfg.get("savgolMaxGlobalStrength", 0.95)),
+        )
+
+        variance = variance_map.astype(np.float64, copy=False)
+        v_valid = variance[valid]
+
+        # Local weight: excess over a robust spatial baseline. Unlike min-max, this
+        # does not treat uniformly high (few walks) or uniformly low (many walks)
+        # variance as a reason to smooth or skip everything.
+        var_median = np.nanmedian(v_valid)
+        var_mad = np.nanmedian(np.abs(v_valid - var_median))
+        mad_scale = max(float(cfg.get("savgolMadScale", 3.0)) * var_mad, 1e-12)
+
+        local = np.zeros_like(variance, dtype=np.float64)
+        local[valid] = np.clip((variance[valid] - var_median) / mad_scale, 0.0, 1.0)
+
+        uniform_frac = float(cfg.get("savgolUniformFraction", 0.45))
+        blend = global_strength * (uniform_frac + (1.0 - uniform_frac) * local)
+        blend = np.clip(blend, 0.0, float(cfg.get("savgolMaxBlend", 0.95)))
+        blend[~valid] = 0.0
+        return blend
+
+    def _savgol_window_for_walks(self, window_length: int, polyorder: int, grid_shape: tuple[int, int]) -> int:
+        """Optionally widen the Savitzky-Golay window at higher walk counts."""
+        cfg = self.output_config or {}
+        if not cfg.get("savgolScaleWindowWithWalks", True):
+            return window_length
+
+        n_walks = int((self.solver_config or {}).get("nWalks", 4096))
+        walk_ref = float(cfg.get("savgolWalkReference", 8192))
+        walk_ratio = max(n_walks / walk_ref, 1.0)
+        extra = int(2 * np.log2(walk_ratio))
+
+        window_length = int(window_length) + extra
+        if window_length % 2 == 0:
+            window_length += 1
+
+        max_window = min(grid_shape)
+        if max_window % 2 == 0:
+            max_window -= 1
+        window_length = min(window_length, max_window)
+        if window_length <= polyorder:
+            window_length = polyorder + 3
+            if window_length % 2 == 0:
+                window_length += 1
+        return window_length
+
+    def apply_variance_guided_savgol(
+        self,
+        grid_values: np.ndarray,
+        variance_map: np.ndarray | None = None,
+        window_length: int | None = None,
+        polyorder: int | None = None,
+    ) -> np.ndarray:
+        """Denoise a depth grid with Savitzky-Golay, blending by variance and walk count.
+
+        Global smoothing strength grows with ``nWalks`` (where MC estimates are
+        trustworthy). Local excess variance targets speckle without flattening
+        uniformly noisy low-walk results.
+        """
+        if variance_map is None:
+            variance_map = self.variance_map
+        if variance_map is None:
+            raise ValueError("No variance map available; run WoSt first.")
+
+        cfg = self.output_config or {}
+        window_length = window_length if window_length is not None else cfg.get("savgolWindowLength", 7)
+        polyorder = polyorder if polyorder is not None else cfg.get("savgolPolyOrder", 2)
+
+        valid = np.isfinite(grid_values) & np.isfinite(variance_map)
+        if not np.any(valid):
+            self.denoised_grid_values = grid_values.copy()
+            return self.denoised_grid_values
+
+        window_length = self._savgol_window_for_walks(
+            window_length, polyorder, grid_values.shape
+        )
+        smoothed = self._savgol_filter_2d(grid_values, window_length, polyorder)
+        blend = self._savgol_blend_map(variance_map, valid)
+
+        out = grid_values.astype(np.float64, copy=True)
+        out[valid] = (
+            blend[valid] * smoothed[valid]
+            + (1.0 - blend[valid]) * grid_values[valid]
+        )
+        out[~valid] = np.nan
+
+        self.denoised_grid_values = out
+        return out
     
     def run_solver(self):
         """Runs the solver. Walk on stars only.
@@ -581,13 +804,16 @@ class SolverZombie:
 
         # run walk on stars
         sample_statistics = self.run_walk_on_stars(sample_pts)
+        self.sample_statistics = sample_statistics
+        self.build_variance_map(sample_statistics)
 
         # extract solution from sample points
         return self.get_solution_from_sample_points(sample_statistics)
 
     def create_grid_values(self, values):
-        grid_res = 256
-        boundary_dist_mask = 1e-2
+        grid_res = self._grid_res()
+        boundary_dist_mask = self.output_config.get("boundaryDistanceMask", 1e-2)\
+            if self.output_config else 1e-2
         grid_values = np.zeros((grid_res, grid_res))
 
         for i in range(grid_res):
@@ -603,6 +829,31 @@ class SolverZombie:
         
         grid_values = grid_values[::-1, :]
         return grid_values
+
+    def _gauge_fix_grid_values(self, grid_values: np.ndarray) -> np.ndarray:
+        """Remove additive constant and linear tilt from a depth grid.
+
+        Poisson solutions (and source-only BVC convolutions) have gauge freedom:
+        an arbitrary plane can appear in the raw values. Per-image min-max then
+        turns that spurious tilt into a false left/right brightness gradient.
+        """
+        out = grid_values.astype(np.float64, copy=True)
+        valid = np.isfinite(out)
+        if not np.any(valid):
+            return out
+
+        rows, cols = np.where(valid)
+        fg = out[valid]
+        plane_coef, *_ = np.linalg.lstsq(
+            np.column_stack([cols, rows, np.ones(len(rows))]),
+            fg,
+            rcond=None,
+        )
+        rr, cc = np.mgrid[0 : out.shape[0], 0 : out.shape[1]]
+        plane = plane_coef[0] * cc + plane_coef[1] * rr + plane_coef[2]
+        out[valid] = fg - plane[valid]
+        out[valid] -= out[valid].mean()
+        return out
 
     def save_image_buffer(self, image_file, image_buffer):
         """Saves the image buffer to disk.
@@ -704,8 +955,9 @@ class SolverZombie:
         # create solve locations on a grid for this demo
         self.output_config = {
             "solutionFile": f"solutions/{self.object_type}/wost.pfm",
-            "gridRes": 256,
-            "boundaryDistanceMask": 1e-2,
+            "solutionFileNoSmoothing": f"solutions/{self.object_type}/wost_no_smoothing.pfm",
+            "gridRes": 512,
+            "boundaryDistanceMask": 1e-4, # default is 1e-2
             "saveDebug": False,
             "saveColormapped": True,
             "colormap": "turbo",
@@ -715,94 +967,23 @@ class SolverZombie:
         self.solve_locations = self.create_grid_points()
         self.distance_info = self.compute_distance_info(self.geometric_queries)
 
-        # run the solver
-        self.solver_type = "wost" # walk on stars
-        self.solver_config = {
-            "nWalks": 16384, #128 by default
-            "maxWalkLength": 1024,
-            "epsilonShellForAbsorbingBoundary": 1e-3,
-            "epsilonShellForReflectingBoundary": 1e-3,
-            "russianRouletteThreshold": 0.99,
-            "splittingThreshold": 1.5,
-            "ignoreAbsorbingBoundaryContribution": True,
-            "ignoreReflectingBoundaryContribution": False,
-            "ignoreSourceContribution": False
-        }
+        
         solution = self.run_solver()
         
         # save the solution to disk
         grid_values = self.create_grid_values(solution)
+        self.save_image_buffer(self.output_config["solutionFileNoSmoothing"], grid_values)
+        MeshFromSolution(self.object_type).save_mesh(depth=grid_values, name="wost_zombie_no_smoothing.ply")
+        grid_values = self.apply_variance_guided_savgol(grid_values, self.variance_map)
         solution_file = self.output_config["solutionFile"]
         self.save_image_buffer(solution_file, grid_values)
-        self.depth_to_trimesh(grid_values)
-
+        MeshFromSolution(self.object_type).save_mesh(depth=grid_values, name="wost_zombie.ply")
         return solution
 
-    def _prepare_depth_for_mesh(
-        self,
-        depth: np.ndarray,
-        mask: np.ndarray | None = None,
-        xy_scale: float = 0.5,
-    ) -> np.ndarray:
-        """Remove gauge freedom and scale Z so relief is visible in 3D.
-
-        Poisson / walk-on-stars height is only defined up to an additive constant
-        and linear tilt; values also sit in normalized PDE units (~1e-2) while
-        mesh XY uses pixel indices (~1e2). Without scaling, Z looks flat.
-        """
-        out = depth.astype(np.float64, copy=True)
-        if mask is None:
-            mask = np.isfinite(out)
-        else:
-            mask = mask & np.isfinite(out)
-        if not np.any(mask):
-            return out
-
-        rows, cols = np.where(mask)
-        plane_coef, *_ = np.linalg.lstsq(
-            np.stack([cols, rows, np.ones_like(cols)], axis=1),
-            out[mask],
-            rcond=None,
-        )
-        rr, cc = np.mgrid[0 : out.shape[0], 0 : out.shape[1]]
-        out = out - (plane_coef[0] * cc + plane_coef[1] * rr + plane_coef[2])
-
-        z_span = out[mask].max() - out[mask].min()
-        xy_span = max(cols.max() - cols.min(), rows.max() - rows.min())
-        if z_span > 1e-6 and xy_span > 0:
-            out = out * (xy_scale * xy_span / z_span)
-        out = out - out[mask].mean()
-        return np.where(mask, out, np.nan)
-
-    def depth_to_trimesh(
-        self,
-        depth: np.ndarray,
-        mask: np.ndarray | None = None,
-        scale_for_display: bool = True,
-    ) -> trimesh.Trimesh:
-        if scale_for_display:
-            depth = self._prepare_depth_for_mesh(depth, mask=mask)
-        H, W = depth.shape
-        mask = np.isfinite(depth) if mask is None else (mask & np.isfinite(depth))
-        u, v = np.meshgrid(np.arange(W), np.arange(H))
-        z = depth
-        # map each pixel to a vertex index (-1 = invalid)
-        vert_idx = np.full((H, W), -1, dtype=np.int64)
-        flat = mask.ravel()
-        vert_idx.ravel()[flat] = np.arange(flat.sum())
-        vertices = np.stack([u[mask], -v[mask], z[mask]], axis=1)
-        faces = []
-        for i in range(H - 1):
-            for j in range(W - 1):
-                a, b, c, d = vert_idx[i, j], vert_idx[i, j + 1], vert_idx[i + 1, j], vert_idx[i + 1, j + 1]
-                if min(a, b, c, d) >= 0:
-                    faces.append([a, b, c])
-                    faces.append([b, d, c])
-        t = trimesh.Trimesh(vertices=vertices, faces=np.asarray(faces), process=False)
-        out_path = f"solutions/{self.object_type}/wost.ply"
-        os.makedirs(os.path.dirname(out_path), exist_ok=True)
-        t.export(out_path)
-        return t
+    def set_config(self, config: dict):
+        # run the solver
+        self.solver_type = "wost" # walk on stars
+        self.solver_config = config
 
 
     def _normals_to_gradients(self, normals: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -844,5 +1025,16 @@ class SolverZombie:
 
 if __name__ == "__main__":
     solver = SolverZombie("pot2", 1)
-    solver.get_surface_normals()
+    solver.load_custom_mesh("quindrant.obj")
+    solver.set_config({
+            "nWalks": 262144, #128 by default
+            "maxWalkLength": 1024,
+            "epsilonShellForAbsorbingBoundary": 1e-3,
+            "epsilonShellForReflectingBoundary": 1e-3,
+            "russianRouletteThreshold": 0.99,
+            "splittingThreshold": 1.5,
+            "ignoreAbsorbingBoundaryContribution": True,
+            "ignoreReflectingBoundaryContribution": False,
+            "ignoreSourceContribution": False
+        })
     solver.zombie_pipeline()

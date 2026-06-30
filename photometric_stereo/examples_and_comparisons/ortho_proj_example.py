@@ -17,6 +17,9 @@ def rasterize_stl(
     img_h: int = 512,
     img_w: int = 512,
     padding: float = 0.9,
+    angle_x: float = 0.0,
+    angle_y: float = 0.0,
+    angle_z: float = 0.0,
 ) -> tuple[NDArray, NDArray, NDArray, NDArray, NDArray]:
     """
     Load an STL file and rasterize it with an orthographic camera.
@@ -29,7 +32,9 @@ def rasterize_stl(
         img_h: Output image height in pixels.
         img_w: Output image width in pixels.
         padding: Fraction of the image to fill (0.9 = 10% border).
-
+        angle_x: Rotation angle around X axis in degrees.
+        angle_y: Rotation angle around Y axis in degrees.
+        angle_z: Rotation angle around Z axis in degrees.
     Returns:
         normals:  (H, W, 3) unit surface normals.  Background = [0, 0, 1].
         depth:    (H, W) raw Z-coordinate of each hit.  Background = 0.
@@ -53,6 +58,14 @@ def rasterize_stl(
     # Rotate so front face (-Y in Z-up print) points toward +Z (camera)
     R_x = trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0])
     mesh.apply_transform(R_x)
+
+    # Rotate around X, Y, Z axes given by angle_x, angle_y, angle_z
+    R_x = trimesh.transformations.rotation_matrix(np.radians(angle_x), [1, 0, 0])
+    mesh.apply_transform(R_x)
+    R_y = trimesh.transformations.rotation_matrix(np.radians(angle_y), [0, 1, 0])
+    mesh.apply_transform(R_y)
+    R_z = trimesh.transformations.rotation_matrix(np.radians(angle_z), [0, 0, 1])
+    mesh.apply_transform(R_z)
 
     # Cat STL needs an additional 90° clockwise rotation around Z
     if "cat" in stl_path.lower():

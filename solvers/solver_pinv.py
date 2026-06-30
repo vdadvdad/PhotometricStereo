@@ -18,8 +18,97 @@ class SolverPInv(SolverAbstract):
         self.light_intensities = loader.load_light_intensities(object_type)
         self.ground_truth = LoadFile().load_ground_truth_normals(object_type)
         self.mask = LoadFile().load_mask(object_type)
+        self.object_type = object_type
         self.solution = None
         self.albedo = None
+
+    @classmethod
+    def from_obj(
+        cls,
+        file_path: str,
+        angle_x: float = 0.0,
+        angle_y: float = 0.0,
+        angle_z: float = 0.0,
+        raster_res: int = 512,
+    ) -> "SolverPInv":
+        object_type = os.path.splitext(os.path.basename(file_path))[0]
+        solver = cls.__new__(cls)
+        solver.object_type = object_type
+        solver.data = None
+        solver.light_directions = None
+        solver.light_intensities = None
+        solver.ground_truth = None
+        solver.solution = None
+        solver.albedo = None
+        solver._apply_mesh_raster(
+            file_path,
+            raster_res,
+            angle_x=angle_x,
+            angle_y=angle_y,
+            angle_z=angle_z,
+            object_type=object_type,
+        )
+        return solver
+
+    def _apply_mesh_raster(
+        self,
+        file_path: str,
+        raster_res: int,
+        *,
+        angle_x: float = 0.0,
+        angle_y: float = 0.0,
+        angle_z: float = 0.0,
+        object_type: str | None = None,
+    ) -> np.ndarray:
+        """Rasterize a mesh at ``raster_res`` and refresh normals + mask."""
+        normals, depth, mask, world_x, world_y = rasterize_stl(
+            file_path,
+            img_h=raster_res,
+            img_w=raster_res,
+            angle_x=angle_x,
+            angle_y=angle_y,
+            angle_z=angle_z,
+        )
+        if object_type is None:
+            object_type = os.path.splitext(os.path.basename(file_path))[0]
+
+        self.object_type = object_type
+        self.normals = normals
+        self.solution = normals
+        self.ground_truth = normals
+        self.mask = mask
+        self._raster_depth = depth
+        self._world_x = world_x
+        self._world_y = world_y
+        self._mesh_path = file_path
+        self._mesh_angles = (angle_x, angle_y, angle_z)
+        self._raster_res = raster_res
+        return normals
+
+    def set_raster_res(self, raster_res: int) -> None:
+        """Re-rasterize a custom mesh when the target resolution changes."""
+        self._raster_res = raster_res
+        self._ensure_raster_matches_grid()
+
+    def _ensure_raster_matches_grid(self) -> None:
+        mesh_path = getattr(self, "_mesh_path", None)
+        if mesh_path is None:
+            return
+        target = getattr(self, "_raster_res", None)
+        if target is None:
+            return
+        h, w = self.mask.shape
+        if h == target and w == target:
+            return
+        angle_x, angle_y, angle_z = self._mesh_angles
+        self._apply_mesh_raster(
+            mesh_path,
+            target,
+            angle_x=angle_x,
+            angle_y=angle_y,
+            angle_z=angle_z,
+            object_type=self.object_type,
+        )
 
     def get_surface_normals(self) -> np.ndarray:
         """Computes surface normals using Pseudo-Inverse Method.
@@ -52,13 +141,22 @@ class SolverPInv(SolverAbstract):
         self.albedo = albedo.reshape(H, W)
         return normals
     
-    def load_custom_mesh(self, file_path: str) -> np.ndarray:
+    def load_custom_mesh(
+        self,
+        file_path: str,
+        angle_x: float = 0.0,
+        angle_y: float = 0.0,
+        angle_z: float = 0.0,
+        raster_res: int = 512,
+    ) -> np.ndarray:
         """Rasterize a mesh for DCT integration (normals + mask only)."""
-        normals, depth, mask, world_x, world_y = rasterize_stl(file_path)
-        self.normals = normals
-        self.solution = normals
-        self.mask = mask
-        return normals
+        return self._apply_mesh_raster(
+            file_path,
+            raster_res,
+            angle_x=angle_x,
+            angle_y=angle_y,
+            angle_z=angle_z,
+        )
 
 if __name__ == "__main__":
     config = json.loads(open("config.json").read())
@@ -67,12 +165,20 @@ if __name__ == "__main__":
     # error = solver.compute_error()
     #print(f"Surface normals: {ans.shape}")
     #print(f"Average angular error: {error[solver.mask].mean():.2f}°")
-    solver = SolverPInv("bear", 94)
-    solver.load_custom_mesh("quindrant.obj")
-    depth = estimate_height_map(solver.solution, solver.mask, raw_values=True)
-    MeshFromSolution("quindrant").save_mesh(
-        depth=depth, mask=solver.mask, name="quindrant_pinv.ply"
+    grid_res = 512
+    solver = SolverPInv.from_obj(
+        "quindrant.obj",
+        angle_x=90.0,
+        angle_y=0.0,
+        angle_z=0.0,
+        raster_res=grid_res,
     )
+    depth = estimate_height_map(solver.solution, solver.mask, raw_values=True)
+    MeshFromSolution(solver.object_type).save_mesh(
+        depth=depth, mask=solver.mask, name=f"{solver.object_type}_pinv.ply"
+    )
+    from photometric_stereo.examples_and_comparisons.gt_depth_checker import check_solver
+    check_solver(solver, depth)
 
     #solver.show_normal_map()
     """

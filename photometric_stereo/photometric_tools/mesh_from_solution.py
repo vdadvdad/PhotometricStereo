@@ -37,7 +37,11 @@ class MeshFromSolution:
 
         z_span = out[mask].max() - out[mask].min()
         xy_span = max(cols.max() - cols.min(), rows.max() - rows.min())
-        if z_span > 1e-6 and xy_span > 0:
+        # Scale Z to the XY extent so relief is visible. Use a scale-invariant
+        # guard (only skip a genuinely flat field); an absolute threshold like
+        # 1e-6 would wrongly skip valid relief once gradients carry the
+        # world-per-pixel factor, leaving the mesh flat at high resolution.
+        if z_span > 0 and xy_span > 0:
             out = out * (xy_scale * xy_span / z_span)
         out = out - out[mask].mean()
         return np.where(mask, out, np.nan)

@@ -219,6 +219,7 @@ class SolverZombieBVC(SolverZombie):
         Returns:
             np.ndarray: array of depth map.
         """
+        self._ensure_raster_matches_grid()
         self.positions, self.indices, self.bounding_box = self.load_boundary_mesh() #load and process the .obj file
         self.pde = self.setup_pde()
         # partition the boundary mesh into absorbing and reflecting boundary elements

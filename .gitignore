@@ -4,7 +4,14 @@ results/
 __pycache__/
 *.pyc
 *.png
+!docs/figures/*.png
 .venv/
+wosx/
+external/
+.DS_Store
+astronomical-quintant/
+fence.obj
+*.pptx
 zombie/
 geometry/
 wost-simple/

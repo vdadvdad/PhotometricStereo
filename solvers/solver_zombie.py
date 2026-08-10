@@ -865,9 +865,9 @@ class SolverZombie():
         pde.has_reflecting_boundary_conditions = zombie.Utils.get_dense_grid_indicator_callback(
             is_reflecting_boundary_buffer, is_reflecting_boundary_shape,
             domain_min, domain_max, dim=2)
-        pde.robin_coeff = zombie.Core.get_constant_robin_coefficient_callback(0.0, dim=2)
+        pde.robin_coeff = zombie.Core.get_constant_robin_coefficient_callback(0.1, dim=2) # TODO: tried 0.01
         pde.absorption_coeff = 0.0
-        pde.are_robin_conditions_pure_neumann = True
+        pde.are_robin_conditions_pure_neumann = False
         pde.are_robin_coeffs_nonnegative = True
 
         return pde
@@ -1878,7 +1878,8 @@ if __name__ == "__main__":
     # "aux", or "both", optionally with refineBiniBoundary=True for a second
     # WoSt pass that re-cuts pockets from the first-pass depth.
     # object_list = ["camshaftBox.obj", "quindrant.obj", "jewel.obj"]
-    object_list = ["quindrant.obj", "jewel.obj", "camshaftBox.obj", "crown.obj"]
+    #object_list = ["quindrant.obj", "jewel.obj", "camshaftBox.obj", "crown.obj"]
+    object_list = ["quindrant.obj"]
     angle_list = {
         "quindrant.obj": (90.0, 0.0, 0.0),
         "fence.obj": (90.0, 0.0, 0.0),

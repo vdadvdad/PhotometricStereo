@@ -2,12 +2,13 @@ import cv2
 import argparse
 import itertools
 
-from load_file import LoadFile
+from photometric_stereo.photometric_tools.load_file import LoadFile
 
 import numpy as np
 import scipy.sparse as sparse
 import matplotlib.pyplot as plt
-from dct_poisson import _remove_tilt
+from numpy.typing import NDArray
+from photometric_stereo.normals_to_depth.dct_poisson import _normals_to_gradients, _remove_tilt
 
 from scipy.sparse.linalg import spsolve
 from sklearn.preprocessing import normalize
@@ -191,9 +192,36 @@ class PoissonOperator(object):
             self.poisson_A = sparse.vstack((self.poisson_A,self.depth_A))
             self.poisson_b = np.hstack((self.poisson_b, self.depth_b))
 
-        depth = spsolve(self.poisson_A.T@self.poisson_A, self.poisson_A.T@self.poisson_b)
+        # Neumann Poisson (and isolated mask pixels with no 4-neighbors) leave
+        # A.T@A singular. Soft Tikhonov gauge-fix so spsolve stays finite on
+        # thin/disconnected masks at low resolution.
+        AtA = (self.poisson_A.T @ self.poisson_A).tocsc()
+        Atb = self.poisson_A.T @ self.poisson_b
+        diag = AtA.diagonal()
+        scale = float(np.max(diag)) if diag.size else 1.0
+        reg = 1e-8 * max(scale, 1.0)
+        AtA = AtA + sparse.eye(AtA.shape[0], format="csc") * reg
+        depth = spsolve(AtA, Atb)
+        depth = np.asarray(depth, dtype=np.float64).reshape(-1)
+        depth = np.nan_to_num(depth, nan=0.0, posinf=0.0, neginf=0.0)
         self.depth.reshape(-1)[self.valid_index] = depth
         return self.depth
+
+
+def integrate_masked_poisson(
+    normals: NDArray,
+    mask: NDArray,
+    scale: float = 1.0,
+) -> NDArray:
+    """Masked sparse Poisson integration (smooth CG baseline)."""
+    p, q = _normals_to_gradients(normals, mask)
+    if scale not in (0.0, 1.0):
+        s = 1.0 / scale
+        p, q = p * s, q * s
+    depth = PoissonOperator(np.dstack([p, q]), mask.astype(np.int8)).run()
+    depth = _remove_tilt(depth, mask)
+    return np.where(mask, depth, 0.0)
+
 
 def read_normal_map(path):
     '''

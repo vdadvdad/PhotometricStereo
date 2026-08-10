@@ -12,6 +12,38 @@ import matplotlib.pyplot as plt
 from photometric_stereo.photometric_tools.mesh_from_solution import MeshFromSolution
 
 
+def robust_xy_bounds(
+    vertices: NDArray,
+    *,
+    low: float = 1.0,
+    high: float = 99.0,
+    expand: float = 0.02,
+) -> tuple[NDArray, NDArray]:
+    """Percentile XY bounds so outlier verts do not shrink the raster fit.
+
+    Returns ``(xy_min, xy_max)`` each shaped ``(2,)``. A small ``expand`` fraction
+    of the robust span is added so legitimate silhouette verts near the
+    percentile tips are not clipped. Falls back to the full AABB if the
+    percentile span is degenerate.
+    """
+    xy = np.asarray(vertices, dtype=np.float64)[:, :2]
+    if xy.shape[0] == 0:
+        raise ValueError("mesh has no vertices")
+
+    lo = np.percentile(xy, low, axis=0)
+    hi = np.percentile(xy, high, axis=0)
+    span = hi - lo
+    if not np.all(np.isfinite(span)) or not np.all(span > 1e-12):
+        lo = xy.min(axis=0)
+        hi = xy.max(axis=0)
+        span = hi - lo
+    if not np.all(span > 1e-12):
+        raise ValueError(f"degenerate mesh xy-bounds: {span}")
+
+    pad = expand * span
+    return lo - pad, hi + pad
+
+
 def rasterize_stl(
     stl_path: str,
     img_h: int = 512,
@@ -20,6 +52,8 @@ def rasterize_stl(
     angle_x: float = 0.0,
     angle_y: float = 0.0,
     angle_z: float = 0.0,
+    *,
+    fit_percentile: tuple[float, float] = (1.0, 99.0),
 ) -> tuple[NDArray, NDArray, NDArray, NDArray, NDArray]:
     """
     Load an STL file and rasterize it with an orthographic camera.
@@ -35,6 +69,10 @@ def rasterize_stl(
         angle_x: Rotation angle around X axis in degrees.
         angle_y: Rotation angle around Y axis in degrees.
         angle_z: Rotation angle around Z axis in degrees.
+        fit_percentile: ``(low, high)`` percentiles for the XY fit box.
+            Ignores outlier verts that would otherwise inflate the AABB and
+            make the object appear too small in-frame. Pass ``(0, 100)`` for
+            the legacy full-AABB fit.
     Returns:
         normals:  (H, W, 3) unit surface normals.  Background = [0, 0, 1].
         depth:    (H, W) raw Z-coordinate of each hit.  Background = 0.
@@ -87,10 +125,26 @@ def rasterize_stl(
 
     logger.debug(f"Mesh extents after rotation (X, Y, Z): {mesh.extents}")
 
-    # Fit mesh into image with padding
-    bounds = mesh.bounds  # [[xmin,ymin,zmin],[xmax,ymax,zmax]]
-    xy_min = bounds[0, :2]
-    xy_max = bounds[1, :2]
+    # Fit mesh into image with padding. Use robust XY percentiles so a few
+    # outlier verts cannot dominate scale (legacy AABB fit via (0, 100)).
+    bounds = mesh.bounds  # Z still uses the full AABB for rays / depth zero.
+    low_p, high_p = fit_percentile
+    if low_p <= 0.0 and high_p >= 100.0:
+        xy_min = bounds[0, :2].copy()
+        xy_max = bounds[1, :2].copy()
+    else:
+        xy_min, xy_max = robust_xy_bounds(
+            mesh.vertices, low=low_p, high=high_p,
+        )
+        aabb_span = bounds[1, :2] - bounds[0, :2]
+        robust_span = xy_max - xy_min
+        shrink = robust_span / np.maximum(aabb_span, 1e-12)
+        if float(np.min(shrink)) < 0.85:
+            logger.info(
+                f"Robust XY fit: AABB span {aabb_span}, "
+                f"p{low_p:g}–p{high_p:g} span {robust_span} "
+                f"(scale ×{1.0 / float(np.min(shrink)):.2f} vs AABB)"
+            )
     xy_range = xy_max - xy_min
     scale = padding * min(img_w / xy_range[0], img_h / xy_range[1])
 

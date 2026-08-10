@@ -5,8 +5,9 @@ Two modes:
   * Calibrated   — caller supplies extrinsic (R, t) and OrthoIntrinsics.
                    Use this to align a world-frame mesh to a known camera.
   * Fit-to-image — both are None; mesh is centered and scaled so its
-                   xy-bounds fill (H, W) with the given padding. Useful for
-                   one-off STL/PLY previews.
+                   robust XY percentiles fill (H, W) with the given padding.
+                   Useful for one-off STL/PLY previews; ignores outlier verts
+                   that would inflate a raw AABB fit.
 
 Conventions:
   * Camera looks along -Z. Pixel rows go top-to-bottom (V flips vs world Y).
@@ -77,10 +78,40 @@ def _apply_extrinsic(
     return out
 
 
+def _robust_xy_bounds(
+    mesh: trimesh.Trimesh,
+    *,
+    low: float = 1.0,
+    high: float = 99.0,
+    expand: float = 0.02,
+) -> tuple[float, float, float, float]:
+    """Percentile XY box so outlier verts do not shrink the orthographic fit."""
+    xy = np.asarray(mesh.vertices, dtype=np.float64)[:, :2]
+    lo = np.percentile(xy, low, axis=0)
+    hi = np.percentile(xy, high, axis=0)
+    span = hi - lo
+    if not np.all(np.isfinite(span)) or not np.all(span > 1e-12):
+        (xmin, ymin, _), (xmax, ymax, _) = mesh.bounds
+        return float(xmin), float(ymin), float(xmax), float(ymax)
+    pad = expand * span
+    lo = lo - pad
+    hi = hi + pad
+    return float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1])
+
+
 def _fit_intrinsics(
-    mesh: trimesh.Trimesh, height: int, width: int, padding: float
+    mesh: trimesh.Trimesh,
+    height: int,
+    width: int,
+    padding: float,
+    *,
+    fit_percentile: tuple[float, float] = (1.0, 99.0),
 ) -> OrthoIntrinsics:
-    (xmin, ymin, _), (xmax, ymax, _) = mesh.bounds
+    low_p, high_p = fit_percentile
+    if low_p <= 0.0 and high_p >= 100.0:
+        (xmin, ymin, _), (xmax, ymax, _) = mesh.bounds
+    else:
+        xmin, ymin, xmax, ymax = _robust_xy_bounds(mesh, low=low_p, high=high_p)
     rng_x, rng_y = xmax - xmin, ymax - ymin
     if rng_x <= 0 or rng_y <= 0:
         raise ValueError(f"degenerate mesh xy-bounds: x={rng_x}, y={rng_y}")
@@ -118,6 +149,7 @@ def rasterize_orthographic(
     extrinsic: tuple[NDArray, NDArray] | None = None,
     intrinsics: OrthoIntrinsics | None = None,
     padding: float = 0.95,
+    fit_percentile: tuple[float, float] = (1.0, 99.0),
 ) -> OrthoRender:
     """Cast a regular pixel grid of -Z rays through a mesh.
 
@@ -131,6 +163,8 @@ def rasterize_orthographic(
             they are fit from the mesh's xy-bounds (`padding`).
         padding: fraction of the image to fill in fit mode. Ignored when
             `intrinsics` is given.
+        fit_percentile: ``(low, high)`` percentiles for fit-mode XY bounds.
+            Mitigates outlier-inflated AABBs; pass ``(0, 100)`` for full AABB.
 
     Returns:
         OrthoRender(depth, normals, mask, intrinsics_used).
@@ -139,7 +173,9 @@ def rasterize_orthographic(
     if extrinsic is not None:
         mesh = _apply_extrinsic(mesh, *extrinsic)
 
-    intr = intrinsics or _fit_intrinsics(mesh, height, width, padding)
+    intr = intrinsics or _fit_intrinsics(
+        mesh, height, width, padding, fit_percentile=fit_percentile,
+    )
     z_origin = float(mesh.bounds[1, 2]) + 1.0
     origins, directions = _ray_grid(height, width, intr, z_origin)
 

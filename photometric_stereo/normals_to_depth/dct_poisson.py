@@ -115,8 +115,11 @@ def _remove_tilt(depth: NDArray, mask: NDArray) -> NDArray:
     H, W = depth.shape
     rows, cols = np.where(mask)
     fg_vals = depth[rows, cols]
-    A = np.column_stack([cols, rows, np.ones_like(cols)])
-    coeffs, _, _, _ = np.linalg.lstsq(A, fg_vals, rcond=None)
+    finite = np.isfinite(fg_vals)
+    if int(finite.sum()) < 3:
+        return depth
+    A = np.column_stack([cols[finite], rows[finite], np.ones(int(finite.sum()), dtype=np.float64)])
+    coeffs, _, _, _ = np.linalg.lstsq(A, fg_vals[finite], rcond=None)
     col_grid, row_grid = np.meshgrid(np.arange(W), np.arange(H))
     plane = coeffs[0] * col_grid + coeffs[1] * row_grid + coeffs[2]
     return depth - plane
@@ -167,6 +170,16 @@ def estimate_height_map(
     depth_norm = (depth - d_min) / max(d_max - d_min, 1e-10)
     depth_u16 = (depth_norm * (2**16 - 1)).clip(0, 2**16 - 1).astype(np.uint16)
     return depth_u16
+
+
+def integrate_dct(
+    normals: NDArray,
+    mask: NDArray,
+    scale: float = 1.0,
+) -> NDArray:
+    """DCT Poisson integration (smooth baseline). ``scale`` is accepted for API compatibility."""
+    del scale
+    return estimate_height_map(normals, mask, raw_values=True)
 
 if __name__ == "__main__":
     normal_map = LoadFile().load_ground_truth_normals("bear", 1)

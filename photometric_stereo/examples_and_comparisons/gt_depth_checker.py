@@ -87,18 +87,23 @@ def infer_mesh_resolution(path: str) -> int:
 def _mesh_to_depth_grid(path: str, shape: tuple[int, int]) -> NDArray:
     """Rebuild a depth grid from a mesh saved by ``MeshFromSolution.save_mesh``.
 
-    ``save_mesh`` writes vertices as ``(x, y, z) = (col, -row, depth)``, so we
-    invert that mapping and scatter z back onto an (H, W) grid; uncovered cells
-    are NaN.
+    ``save_mesh`` writes one vertex per foreground pixel as
+    ``(x, y, z) = (col, -row, depth)``, plus optional non-integer ribbon
+    vertices for thin structures. Only near-integer pixel-center vertices are
+    scattered back onto the (H, W) grid; uncovered cells are NaN.
     """
     import trimesh
 
     mesh = trimesh.load(path, force="mesh", process=False)
     verts = np.asarray(mesh.vertices, dtype=np.float64)
     H, W = shape
-    col = np.rint(verts[:, 0]).astype(int)
-    row = np.rint(-verts[:, 1]).astype(int)
-    z = verts[:, 2]
+    col_f = verts[:, 0]
+    row_f = -verts[:, 1]
+    # Ignore thin-ribbon helper verts (half-pixel offsets).
+    pixel = (np.abs(col_f - np.rint(col_f)) < 1e-6) & (np.abs(row_f - np.rint(row_f)) < 1e-6)
+    col = np.rint(col_f[pixel]).astype(int)
+    row = np.rint(row_f[pixel]).astype(int)
+    z = verts[pixel, 2]
     grid = np.full((H, W), np.nan, dtype=np.float64)
     inside = (row >= 0) & (row < H) & (col >= 0) & (col < W)
     grid[row[inside], col[inside]] = z[inside]
@@ -170,10 +175,49 @@ def best_orientation(recon: NDArray, gt: NDArray, mask: NDArray, auto: bool):
 
 def affine_match(recon: NDArray, gt: NDArray, m: NDArray) -> NDArray:
     """Map recon onto GT scale via least-squares ``recon ~ a*gt + b`` inversion."""
+    if int(np.asarray(m).sum()) < 2:
+        return recon.copy()
     a, b = np.polyfit(gt[m], recon[m], 1)
     if abs(a) < 1e-30:
         return recon.copy()
     return (recon - b) / a
+
+
+def align_depth(
+    recon: NDArray,
+    true: NDArray,
+    mask: NDArray,
+    *,
+    auto_orient: bool = False,
+) -> tuple[NDArray, str]:
+    """Affine-align ``recon`` to ``true`` over ``mask``. Returns (aligned, orientation_key)."""
+    gt_mask = np.asarray(mask, dtype=bool)
+    gt = np.where(gt_mask, np.asarray(true, dtype=np.float64), np.nan)
+    recon = np.asarray(recon, dtype=np.float64)
+    key, recon_o, _, _ = best_orientation(recon, gt, gt_mask, auto_orient)
+    m = gt_mask & np.isfinite(recon_o) & np.isfinite(gt)
+    if int(m.sum()) < 2:
+        return recon_o, key
+    if _corr(recon_o[m], gt[m]) < 0:
+        recon_o = -recon_o
+    return affine_match(recon_o, gt, m), key
+
+
+def metrics(recon: NDArray, true: NDArray, mask: NDArray) -> dict:
+    """Pearson correlation and relative RMSE before/after affine alignment."""
+    gt_mask = np.asarray(mask, dtype=bool)
+    gt = np.where(gt_mask, np.asarray(true, dtype=np.float64), np.nan)
+    recon = np.asarray(recon, dtype=np.float64)
+    m = gt_mask & np.isfinite(recon) & np.isfinite(gt)
+    if not m.any():
+        return {"corr": 0.0, "rel_rmse": float("nan"), "rel_rmse_affine": float("nan")}
+    corr = _corr(recon[m], gt[m])
+    gt_span = float(gt[m].max() - gt[m].min())
+    denom = max(gt_span, 1e-30)
+    rel_rmse = float(np.sqrt(np.mean((recon[m] - gt[m]) ** 2))) / denom
+    aligned = affine_match(recon, gt, m)
+    rel_rmse_affine = float(np.sqrt(np.mean((aligned[m] - gt[m]) ** 2))) / denom
+    return {"corr": corr, "rel_rmse": rel_rmse, "rel_rmse_affine": rel_rmse_affine}
 
 
 def fill_to_mask(recon: NDArray, gt_mask: NDArray) -> NDArray:
@@ -208,19 +252,20 @@ def evaluate_depth(
     title: str = "",
     auto_orient: bool = True,
     fill_display: bool = True,
+    inlier_threshold_frac: float = 0.01,
 ) -> dict:
-    """Align ``recon`` to ``gt_depth`` over ``gt_mask``, report corr/RMSE, save a figure.
+    """Align ``recon`` to ``gt_depth`` over ``gt_mask``, report corr/MAE/inliers, save a figure.
 
     ``recon`` and ``gt_depth`` are (H, W) arrays (NaN or background outside the
     object); ``gt_mask`` is the boolean foreground. The reconstruction is
     aligned by orientation (optional), then a global sign and affine fit before
     the difference map, since the height is only defined up to scale and offset.
 
-    Metrics (correlation, RMSE) are computed on the strict overlap where both
-    recon and GT have data, which is honest and well-registered. ``fill_display``
-    (default True) nearest-fills the recon onto the full GT mask *for the figure
-    only*, so thin 1-2px structures (whose recon pixels sit ~1px off) are visible
-    in the panels instead of dropping out; it does not affect the metrics.
+    Metrics are computed on the strict overlap where both recon and GT have
+    data: Pearson correlation, affine-matched MAE, and the percentage of
+    overlap pixels whose absolute error is within ``inlier_threshold_frac`` of
+    the GT depth span. ``fill_display`` (default True) nearest-fills the recon
+    onto the full GT mask *for the figure only*; it does not affect metrics.
     """
     gt_mask = np.asarray(gt_mask, dtype=bool)
     gt = np.where(gt_mask, np.asarray(gt_depth, dtype=np.float64), np.nan)
@@ -235,13 +280,24 @@ def evaluate_depth(
     # metrics on the strict overlap, after affine matching
     recon_aligned = affine_match(recon_o, gt, m)
     resid = recon_aligned[m] - gt[m]
-    rmse = float(np.sqrt(np.mean(resid**2))) if m.any() else float("nan")
     gt_span = float(np.nanmax(gt[m]) - np.nanmin(gt[m])) if m.any() else 0.0
+    threshold = inlier_threshold_frac * gt_span
+    if m.any():
+        abs_err = np.abs(resid)
+        mae = float(np.mean(abs_err))
+        inlier_pct = float(np.mean(abs_err <= threshold) * 100.0)
+    else:
+        mae = float("nan")
+        inlier_pct = float("nan")
 
     print(f"overlap pixels : {int(m.sum())} / {int(gt_mask.sum())} GT (metrics use overlap)")
     print(f"orientation    : {key}")
     print(f"CORRELATION    : {corr:+.4f}")
-    print(f"affine RMSE    : {rmse:.5f}  ({100.0 * rmse / max(gt_span, 1e-30):.1f}% of GT span)")
+    print(f"MAE            : {mae:.5f}  ({100.0 * mae / max(gt_span, 1e-30):.1f}% of GT span)")
+    print(
+        f"inliers        : {inlier_pct:.1f}% of overlap within {threshold:.5f} "
+        f"({100.0 * inlier_threshold_frac:.1f}% of GT span)"
+    )
 
     # ---- figure: GT (full) | recon (aligned) | diff (blue-white-red) ----
     # display recon over the full mask (nearest-filled) so thin lines show
@@ -261,7 +317,10 @@ def evaluate_depth(
     ax[1].set_title("reconstruction (affine-matched)")
     plt.colorbar(i1, ax=ax[1], fraction=0.046)
     i2 = ax[2].imshow(diff, cmap="bwr", vmin=-dmax, vmax=dmax)
-    ax[2].set_title(f"difference (recon - GT)   corr={corr:+.3f}")
+    ax[2].set_title(
+        f"difference (recon - GT)   corr={corr:+.3f}  "
+        f"MAE={mae:.4f}  inliers={inlier_pct:.0f}%"
+    )
     plt.colorbar(i2, ax=ax[2], fraction=0.046)
     for a in ax:
         a.set_xticks([]); a.set_yticks([])
@@ -274,7 +333,14 @@ def evaluate_depth(
     plt.close(fig)
     print(f"saved diff map : {out_path}")
 
-    return {"correlation": corr, "rmse": rmse, "orientation": key, "out_path": out_path}
+    return {
+        "correlation": corr,
+        "mae": mae,
+        "inlier_pct": inlier_pct,
+        "inlier_threshold": threshold,
+        "orientation": key,
+        "out_path": out_path,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -321,7 +387,7 @@ def check(
 
 
 def check_solver(solver, solution=None, out_path: str | None = None,
-                 auto_orient: bool = False, fill_display: bool = True) -> dict:
+                 auto_orient: bool = False, fill_display: bool = True, object_type: str | None = None) -> dict:
     """Evaluate a solver's reconstruction against its in-memory ground truth.
 
     Call this right after ``zombie_pipeline()``::
@@ -342,18 +408,20 @@ def check_solver(solver, solution=None, out_path: str | None = None,
             "this only works for the from_obj / rasterized path."
         )
 
-    if solution is not None:
-        sol = np.asarray(solution)
-        if sol.ndim == 2:
-            # Already a depth grid (e.g. DCT / pinv ``estimate_height_map``).
-            recon = sol.astype(np.float64, copy=False)
-        elif hasattr(solver, "create_grid_values"):
-            recon = solver.create_grid_values(sol)
-        else:
-            raise ValueError(
-                "solution must be a 2D depth grid, or the solver must provide "
-                "create_grid_values (WoSt path)."
-            )
+    grid_values = getattr(solver, "grid_values", None)
+    sol = np.asarray(solution) if solution is not None else None
+    if sol is not None and sol.ndim == 2:
+        # Already an image-frame depth grid (e.g. DCT / pinv estimate_height_map).
+        recon = sol.astype(np.float64, copy=False)
+    elif grid_values is not None:
+        # Pipeline output, already post-processed and warped to the image frame.
+        recon = np.asarray(grid_values, dtype=np.float64)
+    elif sol is not None and hasattr(solver, "create_grid_values"):
+        recon = solver.create_grid_values(sol)
+        if hasattr(solver, "output_grid_to_image_frame"):
+            # create_grid_values grids live in the bbox frame; warp so that
+            # recon[r, c] and mask[r, c] refer to the same world point.
+            recon = solver.output_grid_to_image_frame(recon)
     elif getattr(solver, "denoised_grid_values", None) is not None:
         recon = np.asarray(solver.denoised_grid_values)
     else:

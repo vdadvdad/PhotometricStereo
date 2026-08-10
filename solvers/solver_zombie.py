@@ -5,10 +5,13 @@ import os
 import cv2
 import matplotlib.pyplot as plt
 from PIL import Image
-from scipy.ndimage import map_coordinates, gaussian_filter
+from scipy.ndimage import map_coordinates, gaussian_filter, distance_transform_edt
 from scipy.signal import savgol_filter
 import trimesh
 from photometric_stereo.photometric_tools.mesh_from_solution import MeshFromSolution
+from photometric_stereo.normals_to_depth.bini_weights import estimate_discontinuity_pockets
+from photometric_stereo.normals_to_depth.aux_edges import estimate_aux_discontinuity_pockets
+from photometric_stereo.examples_and_comparisons.gt_depth_checker import check_solver
 
 class SolverZombie():
 
@@ -22,6 +25,10 @@ class SolverZombie():
         ignoreDivForBoundary: bool = False,
         raster_res: int = 512,
         gradientSmoothing: float = 0.0,
+        discontinuityBoundary: str = "div",
+        biniK: float = 2.0,
+        biniThreshold: float = 0.35,
+        refineBiniBoundary: bool = False,
     ) -> "SolverZombie":
         object_type = os.path.splitext(os.path.basename(file_path))[0]
 
@@ -46,6 +53,9 @@ class SolverZombie():
         # normals; pre-smoothing the gradients attacks that texture floor at the
         # source while keeping the WoSt solve unbiased. 0 disables it.
         solver._gradient_smoothing = float(gradientSmoothing)
+        solver._init_discontinuity_boundary_config(
+            discontinuityBoundary, biniK, biniThreshold, refineBiniBoundary
+        )
 
         solver._apply_mesh_raster(
             file_path,
@@ -59,7 +69,16 @@ class SolverZombie():
         return solver
 
     @classmethod
-    def from_dilitgen(cls, object_type: str, n: int, gradientSmoothing: float = 0.0) -> "SolverZombie":
+    def from_dilitgen(
+        cls,
+        object_type: str,
+        n: int,
+        gradientSmoothing: float = 0.0,
+        discontinuityBoundary: str = "div",
+        biniK: float = 2.0,
+        biniThreshold: float = 0.35,
+        refineBiniBoundary: bool = False,
+    ) -> "SolverZombie":
         loader = LoadFile()
         solver = cls.__new__(cls)
         solver.object_type = object_type
@@ -85,11 +104,45 @@ class SolverZombie():
         solver.reflecting_boundary_value_file = "empty.png"
         solver.is_reflecting_boundary_file = "white.png"
         solver._gradient_smoothing = float(gradientSmoothing)
+        solver._init_discontinuity_boundary_config(
+            discontinuityBoundary, biniK, biniThreshold, refineBiniBoundary
+        )
 
         solver.normal_to_grayscale(solver.ground_truth)
         solver._div_field = solver.compute_source()
         solver.geometry = solver.get_geometry(object_type)
         return solver
+
+    def _init_discontinuity_boundary_config(
+        self,
+        mode: str,
+        k: float,
+        threshold: float,
+        refine: bool,
+    ) -> None:
+        """Configure discontinuity cuts for the WoSt boundary mesh.
+
+        Modes:
+          - ``div``: high-|div| pockets
+          - ``bini``: BiNI bilateral weights
+          - ``aux``: auxiliary-edge IRLS + jump filter (Kim et al. CVPR'24)
+          - ``both``: union of ``div`` and ``bini``
+          - ``none``: silhouette only
+        """
+        allowed = {"div", "bini", "aux", "both", "none"}
+        if mode not in allowed:
+            raise ValueError(f"discontinuityBoundary must be one of {allowed}, got {mode!r}")
+        self._discontinuity_boundary_mode = mode
+        self._bini_k = float(k)
+        self._bini_threshold = float(threshold)
+        self.refineBiniBoundary = bool(refine)
+        self._bini_score_map = None
+        self._bini_wu_map = None
+        self._bini_wv_map = None
+        self._aux_score_map = None
+        self._aux_gu_map = None
+        self._aux_gv_map = None
+        self._boundary_pocket_binary = None
     
     def _source_meta_path(self, image_file: str) -> str:
         base, _ = os.path.splitext(image_file)
@@ -177,12 +230,123 @@ class SolverZombie():
     
 
     def get_geometry(self, object_type: str) -> str:
-        """Builds a 2D boundary-mesh OBJ from the foreground mask and div contours."""
+        """Builds a 2D boundary-mesh OBJ from the foreground mask and discontinuity pockets."""
         mask = np.where(self.mask > 0, 255, 0).astype(np.uint8)
 
         obj_path = f"geometry/{object_type}.obj"
-        self._mask_to_obj(mask, obj_path, div_field=self._div_field)
+        pocket_binary = self._pocket_binary_for_boundary()
+        self._mask_to_obj(mask, obj_path, pocket_binary=pocket_binary)
+        self.save_bini_disc_map()
+        self.save_aux_disc_map()
         return obj_path
+
+    def _pocket_binary_for_boundary(
+        self,
+        depth_hint: np.ndarray | None = None,
+    ) -> np.ndarray | None:
+        """Union of div- / BiNI- / aux-edge discontinuity pockets for boundary cuts."""
+        mode = getattr(self, "_discontinuity_boundary_mode", "div")
+        if mode == "none":
+            return None
+
+        mask_bool = self.mask > 0
+        pocket = np.zeros(self.mask.shape, dtype=np.uint8)
+        skip_div = getattr(self, "ignoreDivForBoundary", False)
+
+        if mode in ("div", "both") and not skip_div:
+            threshold = getattr(self, "_div_pocket_threshold", 0.5)
+            pocket |= (
+                (np.abs(self._div_field) > threshold) & mask_bool
+            ).astype(np.uint8)
+
+        if mode in ("bini", "both"):
+            bini_pocket, score, wu, wv = estimate_discontinuity_pockets(
+                self.ground_truth,
+                mask_bool,
+                depth=depth_hint,
+                k=getattr(self, "_bini_k", 2.0),
+                threshold=getattr(self, "_bini_threshold", 0.35),
+            )
+            self._bini_score_map = score
+            self._bini_wu_map = wu
+            self._bini_wv_map = wv
+            pocket |= bini_pocket
+
+        if mode == "aux":
+            aux_pocket, score, gu, gv = estimate_aux_discontinuity_pockets(
+                self.ground_truth,
+                mask_bool,
+                depth=depth_hint,
+                threshold=getattr(self, "_bini_threshold", 0.35),
+            )
+            self._aux_score_map = score
+            self._aux_gu_map = gu
+            self._aux_gv_map = gv
+            pocket |= aux_pocket
+
+        return pocket if pocket.any() else None
+
+    def save_bini_disc_map(self, image_file: str | None = None) -> str | None:
+        """Save bilateral discontinuity score as a turbo heatmap PNG."""
+        score = getattr(self, "_bini_score_map", None)
+        if score is None:
+            return None
+
+        if image_file is None:
+            out_dir = f"solutions/{self.object_type}"
+            os.makedirs(out_dir, exist_ok=True)
+            image_file = f"{out_dir}/bini_disc_map.png"
+
+        out_dir = os.path.dirname(image_file)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+
+        score_vis = np.where(self.mask, score, np.nan)
+        h, w = score.shape
+        with plt.ioff():
+            fig, ax = plt.subplots(figsize=(w / 100.0, h / 100.0), dpi=100)
+            im = ax.imshow(score_vis, cmap="turbo", vmin=0.0, vmax=1.0)
+            ax.axis("off")
+            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+            fig.savefig(image_file, bbox_inches="tight", pad_inches=0.05)
+            plt.close(fig)
+        return image_file
+
+    def save_aux_disc_map(self, image_file: str | None = None) -> str | None:
+        """Save auxiliary-edge discontinuity score as a turbo heatmap PNG."""
+        score = getattr(self, "_aux_score_map", None)
+        if score is None:
+            return None
+
+        if image_file is None:
+            out_dir = f"solutions/{self.object_type}"
+            os.makedirs(out_dir, exist_ok=True)
+            image_file = f"{out_dir}/aux_disc_map.png"
+
+        out_dir = os.path.dirname(image_file)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+
+        score_vis = np.where(self.mask, score, np.nan)
+        h, w = score.shape
+        with plt.ioff():
+            fig, ax = plt.subplots(figsize=(w / 100.0, h / 100.0), dpi=100)
+            im = ax.imshow(score_vis, cmap="turbo", vmin=0.0, vmax=1.0)
+            ax.axis("off")
+            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+            fig.savefig(image_file, bbox_inches="tight", pad_inches=0.05)
+            plt.close(fig)
+        return image_file
+
+    def _rebuild_boundary_geometry(self, depth_hint: np.ndarray | None = None) -> str:
+        """Rebuild the boundary OBJ after a depth estimate refines discontinuity cuts."""
+        obj_path = f"geometry/{self.object_type}.obj"
+        mask = np.where(self.mask > 0, 255, 0).astype(np.uint8)
+        pocket_binary = self._pocket_binary_for_boundary(depth_hint=depth_hint)
+        self.geometry = self._mask_to_obj(mask, obj_path, pocket_binary=pocket_binary)
+        self.save_bini_disc_map()
+        self.save_aux_disc_map()
+        return self.geometry
 
     def signed_area(self, points: np.ndarray) -> float:
         x, y = points[:, 0], points[:, 1]
@@ -287,20 +451,36 @@ class SolverZombie():
         self,
         mask: np.ndarray,
         obj_path: str,
+        pocket_binary: np.ndarray | None = None,
+        *,
         div_field: np.ndarray | None = None,
     ) -> str:
-        """Write an OBJ line mesh with mask silhouette loops and div>0.5 region loops."""
+        """Write an OBJ line mesh with mask silhouette loops and discontinuity pockets.
+
+        ``pocket_binary`` marks regions where Neumann walls are inserted to stop
+        WoSt from bridging depth gaps (BiNI-style cuts and/or high-|div| zones).
+        ``div_field`` is deprecated; kept for backward compatibility.
+        """
+        if pocket_binary is None and div_field is not None:
+            mask_binary = (mask > 0).astype(np.uint8)
+            threshold = getattr(self, "_div_pocket_threshold", 0.5)
+            pocket_binary = (
+                (np.abs(div_field) > threshold) & (mask_binary > 0)
+            ).astype(np.uint8)
 
         mask_binary = (mask > 0).astype(np.uint8)
         loops = self._contour_loops_from_binary(mask_binary)
 
-        if div_field is not None:
-            threshold = getattr(self, "_div_pocket_threshold", 0.5)
-            div_binary = ((abs(div_field) > threshold) & (mask_binary > 0)).astype(np.uint8)
-            loops.extend(self._contour_loops_from_binary(div_binary))
+        if pocket_binary is not None and pocket_binary.any():
+            loops.extend(self._contour_loops_from_binary(pocket_binary.astype(np.uint8)))
 
         if not loops:
             raise ValueError("No contour above min_area_frac in mask or div field")
+
+        if pocket_binary is not None and pocket_binary.any():
+            self._boundary_pocket_binary = pocket_binary.astype(np.uint8)
+        else:
+            self._boundary_pocket_binary = None
 
         os.makedirs(os.path.dirname(obj_path) or ".", exist_ok=True)
         with open(obj_path, "w") as obj_file:
@@ -363,10 +543,12 @@ class SolverZombie():
         self._div_field = self.compute_source()
 
         obj_path = f"geometry/{object_type}.obj"
-        div_for_boundary = None if ignore_div_for_boundary else self._div_field
+        pocket_binary = self._pocket_binary_for_boundary()
         self.geometry = self._mask_to_obj(
-            mask.astype(np.uint8) * 255, obj_path, div_field=div_for_boundary
+            mask.astype(np.uint8) * 255, obj_path, pocket_binary=pocket_binary
         )
+        self.save_bini_disc_map()
+        self.save_aux_disc_map()
         return normals
 
     def _ensure_raster_matches_grid(self) -> None:
@@ -422,6 +604,16 @@ class SolverZombie():
             return int(self.output_config["gridRes"])
         return 256
 
+    def _pixel_aligned_grid(self) -> bool:
+        """Whether solve locations sit on image pixel centers.
+
+        The default bbox lattice has ~1.1 px spacing with an arbitrary
+        sub-pixel offset, which aliases features thinner than ~2 px into
+        dashes/dots. Pixel-aligned sampling gives every mask pixel exactly one
+        sample and makes the output grid identical to the image frame.
+        """
+        return bool((self.output_config or {}).get("pixelAlignedGrid", False))
+
     def _compute_normalize_params(self) -> tuple[np.ndarray, float]:
         """Match zombie.Utils.normalize: center mesh, scale to unit radius."""
         raw = []
@@ -452,6 +644,48 @@ class SolverZombie():
             return False
         return bool(self.mask[r, c])
 
+    def _zero_mean_source_per_component(
+        self,
+        div: np.ndarray,
+        mask: np.ndarray,
+        pocket_binary: np.ndarray | None,
+    ) -> np.ndarray:
+        """Subtract mean div over each Neumann-isolated region.
+
+        Pure-Neumann Poisson requires zero mean source per connected component
+        separated by reflecting (pocket) walls; otherwise walks trapped inside
+        enclosed pockets accumulate unbounded source contributions.
+        """
+        solve = mask > 0
+        if not np.any(solve):
+            return div.copy()
+
+        out = np.array(div, dtype=np.float64, copy=True)
+        has_pockets = (
+            pocket_binary is not None
+            and pocket_binary.any()
+        )
+
+        def zero_mean_components(binary: np.ndarray) -> None:
+            num_labels, labels = cv2.connectedComponents(
+                binary.astype(np.uint8), connectivity=8
+            )
+            for lbl in range(1, num_labels):
+                sel = labels == lbl
+                if np.any(sel):
+                    out[sel] -= out[sel].mean()
+
+        if has_pockets:
+            pockets = pocket_binary.astype(bool)
+            outer = (solve & ~pockets).astype(np.uint8)
+            if outer.any():
+                zero_mean_components(outer)
+            zero_mean_components(pockets.astype(np.uint8))
+        else:
+            zero_mean_components(solve.astype(np.uint8))
+
+        return out.astype(div.dtype, copy=False)
+
     def _build_bbox_aligned_source_buffer(self, div: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Resample div(p, q) onto the solve grid (``gridRes`` × ``gridRes``)."""
         grid_res = self._grid_res()
@@ -476,6 +710,13 @@ class SolverZombie():
             mask.astype(np.float64), [img_row, img_col], order=0, mode="constant", cval=0.0
         ) > 0.5
         sampled = np.where(sampled_mask, sampled, 0.0)
+
+        # Jacobian for the change of variables pixel -> normalized domain.
+        # div is a per-pixel² Laplacian, but WoSt solves on the geometry
+        # normalized to unit radius (R = _normalize_radius pixels), where
+        # Δ_norm u = R² · Δ_px z. Without R² the solution is R² times too
+        # small (~1e5 at 1024²) and sits near float32 quantization noise.
+        sampled = sampled * (self._normalize_radius ** 2)
 
         image_shape = np.array([grid_res, grid_res], dtype=np.int32)
         return sampled.flatten().astype(np.float32), image_shape
@@ -573,7 +814,6 @@ class SolverZombie():
         """Sets up the PDE for the problem.
 
         Various assumptions are made in this function:
-        - Source value is a placeholder.
         - Absorbing boundary value is a placeholder.
         - Robin coefficient is 0.0.
         - Robin conditions are pure Neumann.
@@ -588,8 +828,15 @@ class SolverZombie():
         """
         # load the model problem configuration
         #source_value_buffer, _ = self.load_image_buffer(self.source_value_file)
-        source_value_buffer = self._div_field
-        div = source_value_buffer.reshape(self.mask.shape)
+        div = self._div_field.reshape(self.mask.shape)
+        # Pure-Neumann solvability workaround: subtract the mean source per
+        # Neumann-isolated component. Disable to feed the raw divergence.
+        if bool((self.solver_config or {}).get("zeroMeanSourcePerComponent", True)):
+            div = self._zero_mean_source_per_component(
+                div,
+                self.mask,
+                getattr(self, "_boundary_pocket_binary", None),
+            )
         source_value_buffer, source_value_shape = self._build_bbox_aligned_source_buffer(
             div, self.mask
         )
@@ -658,12 +905,23 @@ class SolverZombie():
         use_sdf_for_absorbing_boundary = False
         sdf_grid_resolution = self._grid_res()
 
-        # Pure-Neumann: no Dirichlet segments. WoSt needs silhouette distance (not bbox
-        # distance) for star radii. Register the reflecting mesh on the Dirichlet handler
-        # for distance queries only; keep ignoreAbsorbingBoundaryContribution=True.
-        # The duplicate mesh breaks watertight parity ray tests, so disable those here.
+        # Pure-Neumann on every boundary (default): the Dirichlet handler is
+        # built from the (empty) absorbing set only, so distance-to-absorbing
+        # queries return inf and walks are never terminated at walls; they
+        # reflect off the Neumann handler instead. Unbiased but high-variance:
+        # every walk runs to maxWalkLength.
+        #
+        # solver_config["terminateWalksAtWalls"] = True restores the previous
+        # workaround: the reflecting mesh is also registered on the Dirichlet
+        # handler, so WoSt kills walks inside the absorbing epsilon shell with
+        # zero contribution. That effectively solves a homogeneous-Dirichlet
+        # problem (z clamped to 0 at the silhouette) - biased toward an
+        # over-smooth bowl, but fast and low-variance.
         pure_neumann = len(reflecting_boundary_indices) > 0 and len(absorbing_boundary_indices) == 0
         domain_is_watertight = not pure_neumann
+        terminate_walks_at_walls = bool(
+            (self.solver_config or {}).get("terminateWalksAtWalls", False)
+        )
 
         domain_min = bounding_box[0]
         domain_max = bounding_box[1]
@@ -671,7 +929,7 @@ class SolverZombie():
 
         dist_query_positions = absorbing_boundary_positions
         dist_query_indices = absorbing_boundary_indices
-        if pure_neumann:
+        if pure_neumann and terminate_walks_at_walls:
             dist_query_positions = reflecting_boundary_positions
             dist_query_indices = reflecting_boundary_indices
 
@@ -724,6 +982,9 @@ class SolverZombie():
                 dirichlet_boundary_handler, robin_boundary_handler
         
     def create_grid_points(self):
+        if self._pixel_aligned_grid():
+            return self._create_pixel_aligned_grid_points()
+
         grid_res = self._grid_res()
         grid_min = self.bounding_box[0]
         grid_max = self.bounding_box[1]
@@ -737,6 +998,25 @@ class SolverZombie():
                 grid_points[index][1] = (j / float(grid_res)) * extent[1] + grid_min[1]
 
         return grid_points
+
+    def _create_pixel_aligned_grid_points(self) -> np.ndarray:
+        """One solve location per image pixel center, in row-major (r, c) order.
+
+        Inverts ``_world_to_image_coords`` exactly, so ``_point_in_mask`` on
+        point ``r * w + c`` reads ``mask[r, c]`` and thin mask features are
+        sampled without aliasing.
+        """
+        h, w = self.mask.shape
+        rr, cc = np.meshgrid(
+            np.arange(h, dtype=np.float64),
+            np.arange(w, dtype=np.float64),
+            indexing="ij",
+        )
+        raw_x = cc
+        raw_y = (h - 1) - rr
+        world_x = (raw_x - self._normalize_cm[0]) / self._normalize_radius
+        world_y = (raw_y - self._normalize_cm[1]) / self._normalize_radius
+        return np.stack([world_x.ravel(), world_y.ravel()], axis=1)
 
     def compute_distance_info(self, geometric_queries):
         # compute distance to absorbing and reflecting boundaries
@@ -802,7 +1082,7 @@ class SolverZombie():
         # load config settings
         epsilon_shell_for_absorbing_boundary = self.solver_config["epsilonShellForAbsorbingBoundary"]
         epsilon_shell_for_reflecting_boundary = self.solver_config["epsilonShellForReflectingBoundary"]
-        silhouette_precision = 1e-3
+        silhouette_precision = self.solver_config["silhouettePrecision"]
         russian_roulette_threshold = self.solver_config["russianRouletteThreshold"]
         splitting_threshold = self.solver_config["splittingThreshold"]
 
@@ -1030,9 +1310,21 @@ class SolverZombie():
         return self.get_solution_from_sample_points(sample_statistics)
 
     def create_grid_values(self, values):
-        grid_res = self._grid_res()
         boundary_dist_mask = self.output_config.get("boundaryDistanceMask", 1e-2)\
             if self.output_config else 1e-2
+
+        if self._pixel_aligned_grid():
+            # Points were created row-major over image pixels: the reshaped
+            # array is already in the image frame, no transpose/flip needed.
+            h, w = self.mask.shape
+            info = np.asarray(self.distance_info, dtype=np.float64)
+            in_region = info[:, 0] > 0.5
+            dist = np.minimum(info[:, 1], info[:, 2])
+            vals = np.asarray(values, dtype=np.float64)
+            flat = np.where(in_region & (dist > boundary_dist_mask), vals, np.nan)
+            return flat.reshape(h, w)
+
+        grid_res = self._grid_res()
         grid_values = np.zeros((grid_res, grid_res))
 
         for i in range(grid_res):
@@ -1072,6 +1364,260 @@ class SolverZombie():
         plane = plane_coef[0] * cc + plane_coef[1] * rr + plane_coef[2]
         out[valid] = fg - plane[valid]
         out[valid] -= out[valid].mean()
+        return out
+
+    def _resample_to_output_grid(
+        self,
+        field: np.ndarray,
+        *,
+        order: int = 1,
+    ) -> np.ndarray:
+        """Resample a mask-resolution field onto the WoSt output grid layout."""
+        if self._pixel_aligned_grid():
+            # Output grid == image frame: no resampling needed.
+            return np.asarray(field, dtype=np.float64).copy()
+
+        grid_res = self._grid_res()
+        h_src, w_src = field.shape[:2]
+        bmin = np.asarray(self.bounding_box[0], dtype=np.float64)
+        bmax = np.asarray(self.bounding_box[1], dtype=np.float64)
+        extent = bmax - bmin
+
+        rows = np.arange(grid_res, dtype=np.float64)
+        cols = np.arange(grid_res, dtype=np.float64)
+        ii, jj = np.meshgrid(rows, cols, indexing="ij")
+        world_x = bmin[0] + (ii + 0.5) / grid_res * extent[0]
+        world_y = bmin[1] + (jj + 0.5) / grid_res * extent[1]
+
+        raw_x = world_x * self._normalize_radius + self._normalize_cm[0]
+        raw_y = world_y * self._normalize_radius + self._normalize_cm[1]
+        img_row = (h_src - 1) - raw_y
+        img_col = raw_x
+
+        sampled = map_coordinates(
+            np.asarray(field, dtype=np.float64),
+            [img_row, img_col],
+            order=order,
+            mode="constant",
+            cval=0.0,
+        )
+        return sampled.T[::-1, :]
+
+    def _solve_grid_component_labels(self) -> np.ndarray:
+        """Label WoSt solve regions separated by Neumann pocket walls.
+
+        Pocket voxels are reflecting walls, not independent depth regions, so
+        they are excluded (label 0) from component stitching.
+        """
+        mask_grid = self._resample_to_output_grid(self.mask > 0, order=0) > 0.5
+        pocket_binary = getattr(self, "_boundary_pocket_binary", None)
+        if pocket_binary is not None and pocket_binary.any():
+            pocket_grid = self._resample_to_output_grid(
+                pocket_binary.astype(np.uint8), order=0
+            ) > 0.5
+        else:
+            pocket_grid = np.zeros_like(mask_grid, dtype=bool)
+
+        solve_mask = (mask_grid & ~pocket_grid).astype(np.uint8)
+        labels = np.zeros(mask_grid.shape, dtype=np.int32)
+        if solve_mask.any():
+            _, labels = cv2.connectedComponents(solve_mask, connectivity=8)
+        return labels
+
+    def _mask_pocket_pixels(self, grid_values: np.ndarray) -> np.ndarray:
+        """NaN out solve-grid pixels inside pocket walls.
+
+        Pocket interiors are enclosed by reflecting walls: walks starting there
+        are trapped in a tiny Neumann cell and produce meaningless values that
+        would otherwise contaminate saved outputs and metrics.
+        """
+        pocket_binary = getattr(self, "_boundary_pocket_binary", None)
+        if pocket_binary is None or not pocket_binary.any():
+            return grid_values
+        pocket_grid = self._resample_to_output_grid(
+            pocket_binary.astype(np.uint8), order=0
+        ) > 0.5
+        out = np.array(grid_values, dtype=np.float64, copy=True)
+        out[pocket_grid] = np.nan
+        return out
+
+    def output_grid_to_image_frame(self, grid_values: np.ndarray) -> np.ndarray:
+        """Warp a bbox-aligned output grid onto the image pixel frame.
+
+        ``create_grid_values`` grids cover the tight square bounding box of the
+        normalized boundary mesh, not the image: with 10% raster padding the
+        two frames differ by a ~10% zoom plus offset, so comparing them
+        pixel-to-pixel against mask-resolution fields (GT depth, mask) is
+        misregistered (measured silhouette IoU ~0.5). This inverts the
+        ``create_grid_points`` layout so out[r, c] and mask[r, c] refer to the
+        same world point.
+        """
+        if self._pixel_aligned_grid():
+            # Grid already lives in the image frame; just apply the mask.
+            out = np.asarray(grid_values, dtype=np.float64)
+            return np.where(self.mask > 0, out, np.nan)
+
+        grid_res = self._grid_res()
+        h, w = self.mask.shape
+        bmin = np.asarray(self.bounding_box[0], dtype=np.float64)
+        bmax = np.asarray(self.bounding_box[1], dtype=np.float64)
+        extent = bmax - bmin
+
+        rr, cc = np.meshgrid(
+            np.arange(h, dtype=np.float64),
+            np.arange(w, dtype=np.float64),
+            indexing="ij",
+        )
+        raw_x = cc
+        raw_y = (h - 1) - rr
+        world_x = (raw_x - self._normalize_cm[0]) / self._normalize_radius
+        world_y = (raw_y - self._normalize_cm[1]) / self._normalize_radius
+
+        # create_grid_values layout: G[N-1-j, i] holds the value at world
+        # (bmin_x + i/N * ext_x, bmin_y + j/N * ext_y) (cell corners).
+        gi = (world_x - bmin[0]) / extent[0] * grid_res
+        gj = (world_y - bmin[1]) / extent[1] * grid_res
+        g_row = (grid_res - 1) - gj
+        g_col = gi
+
+        valid = np.isfinite(grid_values)
+        filled = np.array(grid_values, dtype=np.float64, copy=True)
+        if valid.any() and (~valid).any():
+            # nearest-fill NaNs so bilinear sampling near the silhouette does
+            # not erode valid pixels; validity is warped separately below.
+            _, idx = distance_transform_edt(
+                ~valid, return_distances=True, return_indices=True
+            )
+            filled = filled[tuple(idx)]
+
+        sampled = map_coordinates(
+            filled, [g_row, g_col], order=1, mode="constant", cval=np.nan
+        )
+        sampled_valid = map_coordinates(
+            valid.astype(np.float64), [g_row, g_col],
+            order=0, mode="constant", cval=0.0,
+        ) > 0.5
+        return np.where(sampled_valid & (self.mask > 0), sampled, np.nan)
+
+    def _component_interior_mask(
+        self,
+        component_mask: np.ndarray,
+        ring_width: int,
+    ) -> np.ndarray:
+        """Return component pixels at least ``ring_width`` away from its edge."""
+        comp = component_mask.astype(np.uint8)
+        if ring_width <= 0:
+            return component_mask.astype(bool)
+        k = 2 * ring_width + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        eroded = cv2.erode(comp, kernel, iterations=1)
+        return eroded.astype(bool)
+
+    def _dct_depth_hint_grid(self) -> np.ndarray:
+        """DCT-Poisson depth hint, resampled to WoSt output grid."""
+        from photometric_stereo.normals_to_depth.dct_poisson import estimate_height_map
+
+        hint = estimate_height_map(
+            self.ground_truth,
+            self.mask > 0,
+            raw_values=True,
+        )
+        scale = self._grad_pixel_scale()
+        if scale != 1.0:
+            hint = hint * scale
+        return self._resample_to_output_grid(hint, order=1)
+
+    def apply_component_hint_offsets(
+        self,
+        grid_values: np.ndarray,
+        depth_hint: np.ndarray | None = None,
+        *,
+        ring_width: int = 2,
+        min_ring_samples: int = 8,
+    ) -> np.ndarray:
+        """Shift component means to a hint using robust ring-median offsets.
+
+        The largest component is anchored (unchanged). All other components get
+        one constant additive offset only; no smoothing or spatial blending.
+        """
+        labels = self._solve_grid_component_labels()
+        n_components = int(labels.max())
+        if n_components == 0:
+            return grid_values.copy()
+
+        if depth_hint is None:
+            depth_hint = self._dct_depth_hint_grid()
+        hint = np.asarray(depth_hint, dtype=np.float64)
+
+        out = np.array(grid_values, dtype=np.float64, copy=True)
+        valid = np.isfinite(out) & (labels > 0) & np.isfinite(hint)
+        if not np.any(valid):
+            return out
+
+        sizes = np.bincount(labels[valid].ravel(), minlength=n_components + 1)
+        anchor_id = int(np.argmax(sizes[1:]) + 1)
+        offsets: dict[int, float] = {anchor_id: 0.0}
+
+        # DCT and WoSt can differ by global sign/scale/offset depending on the
+        # gradient convention and integration gauge. Keep dct_poisson unchanged,
+        # but align the hint to WoSt on the anchor component before stitching.
+        anchor_valid = (labels == anchor_id) & valid
+        if np.any(anchor_valid):
+            h_anchor = hint[anchor_valid]
+            z_anchor = out[anchor_valid]
+
+            # Test both sign conventions and keep the one with higher |corr|.
+            candidates = (h_anchor, -h_anchor)
+            best_idx = 0
+            best_score = -np.inf
+            for idx, cand in enumerate(candidates):
+                if cand.size < 2 or np.std(cand) < 1e-12 or np.std(z_anchor) < 1e-12:
+                    score = 0.0
+                else:
+                    score = abs(float(np.corrcoef(cand, z_anchor)[0, 1]))
+                if score > best_score:
+                    best_score = score
+                    best_idx = idx
+
+            if best_idx == 1:
+                hint = -hint
+                h_anchor = -h_anchor
+
+            # Affine fit hint->WoSt on anchor only: z ≈ a * hint + b
+            if h_anchor.size >= 2:
+                h_std = float(np.std(h_anchor))
+                z_std = float(np.std(z_anchor))
+                if h_std > 1e-12 and z_std > 1e-12:
+                    a, b = np.polyfit(h_anchor, z_anchor, 1)
+                else:
+                    a, b = 1.0, float(np.median(z_anchor - h_anchor))
+                if np.isfinite(a) and np.isfinite(b) and abs(a) > 1e-12:
+                    hint = a * hint + b
+
+        for comp_id in range(1, n_components + 1):
+            if comp_id == anchor_id:
+                continue
+
+            comp = labels == comp_id
+            comp_valid = comp & valid
+            if not np.any(comp_valid):
+                offsets[comp_id] = 0.0
+                continue
+
+            # Sample away from pocket walls when possible; fall back to the full
+            # component. Gauge offsets are constant per region, so interior
+            # medians are more reliable than boundary rings.
+            interior = self._component_interior_mask(comp, ring_width) & comp_valid
+            if int(interior.sum()) < min_ring_samples:
+                interior = comp_valid
+
+            diff = hint[interior] - out[interior]
+            diff = diff[np.isfinite(diff)]
+            offset = float(np.median(diff)) if diff.size else 0.0
+            out[comp_valid] += offset
+            offsets[comp_id] = offset
+
+        self._component_hint_offsets = offsets
         return out
 
     def save_image_buffer(self, image_file, image_buffer):
@@ -1142,6 +1688,29 @@ class SolverZombie():
         depth = np.zeros(shape=(self.normals.shape[0], self.normals.shape[1]), dtype=np.float32)
         return depth
 
+    def _setup_and_run_wost(self) -> np.ndarray:
+        """Load boundary geometry, build PDE queries, and run Walk on Stars."""
+        self.positions, self.indices, self.bounding_box = self.load_boundary_mesh()
+        self.pde = self.setup_pde()
+        absorbing_boundary_positions, absorbing_boundary_indices,\
+            reflecting_boundary_positions, reflecting_boundary_indices =\
+                self.partition_boundary_mesh()
+        min_robin_coeff_values = zombie.FloatList([0] * len(reflecting_boundary_indices))
+        max_robin_coeff_values = zombie.FloatList([0] * len(reflecting_boundary_indices))
+
+        solve_double_sided = False
+        self.geometric_queries, self.sdf_grid_for_absorbing_boundary,\
+            self.absorbing_boundary_handler, self.reflecting_boundary_handler =\
+                self.setup_geometric_queries(self.bounding_box,
+                                        absorbing_boundary_positions, absorbing_boundary_indices,
+                                        reflecting_boundary_positions, reflecting_boundary_indices,
+                                        min_robin_coeff_values, max_robin_coeff_values,
+                                        self.pde.are_robin_conditions_pure_neumann, solve_double_sided)
+
+        self.solve_locations = self.create_grid_points()
+        self.distance_info = self.compute_distance_info(self.geometric_queries)
+        return self.run_solver()
+
     def zombie_pipeline(self) -> np.ndarray:
         """Runs the zombie pipeline, similar to the demo.
 
@@ -1152,37 +1721,58 @@ class SolverZombie():
             np.ndarray: array of depth map.
         """
         self._ensure_raster_matches_grid()
-        self.positions, self.indices, self.bounding_box = self.load_boundary_mesh() #load and process the .obj file
-        self.pde = self.setup_pde()
-        # partition the boundary mesh into absorbing and reflecting boundary elements
-        absorbing_boundary_positions, absorbing_boundary_indices,\
-            reflecting_boundary_positions, reflecting_boundary_indices =\
-                self.partition_boundary_mesh()
-        min_robin_coeff_values = zombie.FloatList([0] * len(reflecting_boundary_indices))
-        max_robin_coeff_values = zombie.FloatList([0] * len(reflecting_boundary_indices))
+        solution = self._setup_and_run_wost()
 
-        # set up the geometric queries for the absorbing and reflecting boundary
-        solve_double_sided = False
-        # Handlers must outlive geometric_queries; their BVH backs the distance callbacks.
-        self.geometric_queries, self.sdf_grid_for_absorbing_boundary,\
-            self.absorbing_boundary_handler, self.reflecting_boundary_handler =\
-                self.setup_geometric_queries(self.bounding_box,
-                                        absorbing_boundary_positions, absorbing_boundary_indices,
-                                        reflecting_boundary_positions, reflecting_boundary_indices,
-                                        min_robin_coeff_values, max_robin_coeff_values,
-                                        self.pde.are_robin_conditions_pure_neumann, solve_double_sided)
+        refine = getattr(self, "refineBiniBoundary", False)
+        mode = getattr(self, "_discontinuity_boundary_mode", "div")
+        if refine and mode in ("bini", "aux", "both"):
+            grid_values = self.create_grid_values(solution)
+            depth_hint = np.where(np.isfinite(grid_values), grid_values, 0.0)
+            self._rebuild_boundary_geometry(depth_hint=depth_hint)
+            solution = self._setup_and_run_wost()
 
-        # create solve locations on a grid for this demo
-        self.solve_locations = self.create_grid_points()
-        self.distance_info = self.compute_distance_info(self.geometric_queries)
-
-        
-        solution = self.run_solver()
-        
         # save the solution to disk
         grid_values = self.create_grid_values(solution)
+        cfg = self.output_config or {}
+        # Optionally NaN out cells enclosed by pocket walls. Off by default:
+        # pocket interiors are solved like any other region, even though walks
+        # there are confined by the surrounding Neumann walls.
+        if bool(cfg.get("maskPocketPixels", False)):
+            grid_values = self._mask_pocket_pixels(grid_values)
+        # Per-component constant depth shifts toward the DCT hint (stitching).
+        if bool(cfg.get("componentOffsetFromHint", False)):
+            grid_values = self.apply_component_hint_offsets(
+                grid_values,
+                ring_width=int(cfg.get("componentOffsetRingWidth", 2)),
+                min_ring_samples=int(cfg.get("componentOffsetMinRingSamples", 8)),
+            )
+            offsets = getattr(self, "_component_hint_offsets", {})
+            n_shifted = sum(1 for v in offsets.values() if abs(v) > 1e-6)
+            max_offset = max((abs(v) for v in offsets.values()), default=0.0)
+            print(
+                f"componentOffsetFromHint: {int(self._solve_grid_component_labels().max())} "
+                f"components, {n_shifted} shifted, max_offset={max_offset:.6g}"
+            )
+        # Everything downstream (saved images, meshes, GT checks) works in the
+        # image pixel frame; the bbox-aligned grid is an internal artifact.
+        # Disable only to inspect the raw solve-grid layout.
+        if bool(cfg.get("warpOutputToImageFrame", True)):
+            grid_values = self.output_grid_to_image_frame(grid_values)
+        self.grid_values = grid_values
         self.save_image_buffer(self.output_config["solutionFileNoSmoothing"], grid_values)
-        MeshFromSolution(self.object_type).save_mesh(depth=grid_values, name="wost_zombie_no_smoothing.ply")
+        # Mesh XY uses pixel indices while the solution z is in world units;
+        # divide by the world-per-pixel factor so z is in pixel units too and
+        # the relief aspect ratio is metric without display rescaling.
+        MeshFromSolution(self.object_type).save_mesh(
+            depth=grid_values / self._grad_pixel_scale(),
+            name="wost_zombie_no_smoothing.ply",
+            scale_for_display=bool(cfg.get("meshScaleForDisplay", True)),
+            remove_statistical_outliers=bool(
+                cfg.get("meshRemoveStatisticalOutliers", False)
+            ),
+            outlier_nb_neighbors=int(cfg.get("meshOutlierNbNeighbors", 20)),
+            outlier_std_ratio=float(cfg.get("meshOutlierStdRatio", 2.0)),
+        )
         """
         grid_values = self.apply_variance_guided_savgol(grid_values, self.variance_map)
         solution_file = self.output_config["solutionFile"]
@@ -1192,7 +1782,6 @@ class SolverZombie():
         return solution
 
     def set_solver_config(self, config: dict):
-        # run the solver
         self.solver_type = "wost" # walk on stars
         self.solver_config = config
 
@@ -1284,40 +1873,73 @@ class SolverZombie():
 
 
 if __name__ == "__main__":
-    #quindrant and fence needs angle_x=90.0, angle_y=0.0, angle_z=0.0
-    grid_res = 512
-    solver = SolverZombie.from_obj(
-        "quindrant.obj",
-        angle_x=90.0,
-        angle_y=0.0,
-        angle_z=0.0,
-        ignoreDivForBoundary=True,
-        raster_res=grid_res,
-        gradientSmoothing=4.0,
-    )
-    #solver.load_custom_mesh("quindrant.obj", angle_x=90.0, angle_y=0.0, angle_z=0.0)
-    solver.set_solver_config({
-            "nWalks": 16384, #128 by default
-            "maxWalkLength": 1024,
-            "epsilonShellForAbsorbingBoundary": 1e-3,
-            "epsilonShellForReflectingBoundary": 1e-3,
-            "russianRouletteThreshold": 0.99,
-            "splittingThreshold": 1.5,
-            "ignoreAbsorbingBoundaryContribution": True,
-            "ignoreReflectingBoundaryContribution": False,
-            "ignoreSourceContribution": False,
-        })
-    solver.set_output_config({
-            "solutionFile": f"solutions/{solver.object_type}/wost.pfm",
-            "solutionFileNoSmoothing": f"solutions/{solver.object_type}/wost_no_smoothing.pfm",
-            "gridRes": grid_res,
-            "boundaryDistanceMask": 1e-6, # default is 1e-2
-            "saveDebug": False,
-            "saveColormapped": True,
-            "colormap": "turbo",
-            "colormapMinVal": 0.0,
-            "colormapMaxVal": 1.1
-        })
-    sol = solver.zombie_pipeline()
-    from photometric_stereo.examples_and_comparisons.gt_depth_checker import check_solver
-    check_solver(solver, sol)
+    # quindrant and fence need angle_x=90.0, angle_y=0.0, angle_z=0.0
+    # For disconnected / multi-depth surfaces use discontinuityBoundary="bini",
+    # "aux", or "both", optionally with refineBiniBoundary=True for a second
+    # WoSt pass that re-cuts pockets from the first-pass depth.
+    # object_list = ["camshaftBox.obj", "quindrant.obj", "jewel.obj"]
+    object_list = ["quindrant.obj", "jewel.obj", "camshaftBox.obj", "crown.obj"]
+    angle_list = {
+        "quindrant.obj": (90.0, 0.0, 0.0),
+        "fence.obj": (90.0, 0.0, 0.0),
+        "jewel.obj": (90.0, 0.0, 0.0),
+        "camshaftBox.obj": (0.0, 45.0, 0.0),
+        "crown.obj": (0.0, 0.0, 0.0),
+    }
+    
+    grid_res = 512 # minimum is 512, object-dependent 
+    for object_type in object_list:
+        if angle_list.get(object_type) is not None:
+            angle_x, angle_y, angle_z = angle_list[object_type]
+        else:
+            angle_x, angle_y, angle_z = 0.0, 0.0, 0.0
+        solver = SolverZombie.from_obj(
+            object_type,
+            angle_x=angle_x,
+            angle_y=angle_y,
+            angle_z=angle_z,
+            ignoreDivForBoundary=False,
+            raster_res=grid_res,
+            gradientSmoothing=0.0,
+            discontinuityBoundary="none",
+            biniK=2.0,
+            biniThreshold=0.35,
+            refineBiniBoundary=False,
+        )
+        #solver.load_custom_mesh("quindrant.obj", angle_x=90.0, angle_y=0.0, angle_z=0.0)
+        solver.set_solver_config({
+                "nWalks": 65536, #128 by default
+                "maxWalkLength": 1024, #1024 by default
+                "epsilonShellForAbsorbingBoundary": 1e-6,
+                "epsilonShellForReflectingBoundary": 1e-6,
+                "silhouettePrecision": 1e-3, #default is 1e-3
+                "russianRouletteThreshold": 0.99,
+                "splittingThreshold": 1.5,
+                "ignoreAbsorbingBoundaryContribution": True,
+                "ignoreReflectingBoundaryContribution": False,
+                "ignoreSourceContribution": False,
+                "terminateWalksAtWalls": True,
+                "zeroMeanSourcePerComponent": False,
+
+            })
+        solver.set_output_config({
+                "solutionFile": f"solutions/{solver.object_type}/wost.pfm",
+                "solutionFileNoSmoothing": f"solutions/{solver.object_type}/wost_no_smoothing.pfm",
+                "gridRes": grid_res,
+                "boundaryDistanceMask": 1e-6, # default is 1e-2
+                # Solve at image pixel centers instead of the bbox lattice:
+                # no aliasing on thin features, output is already registered
+                # to the image frame (warpOutputToImageFrame becomes a no-op).
+                "pixelAlignedGrid": False,
+                "saveDebug": False,
+                "saveColormapped": True,
+                "colormap": "turbo",
+                "colormapMinVal": 0.0,
+                "colormapMaxVal": 1.1,
+                "componentOffsetFromHint": False,
+                "maskPocketPixels": False,
+                "warpOutputToImageFrame": True,
+                "meshScaleForDisplay": False,
+            })
+        sol = solver.zombie_pipeline()
+        check_solver(solver, sol)

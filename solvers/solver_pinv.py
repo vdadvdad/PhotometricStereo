@@ -167,7 +167,7 @@ if __name__ == "__main__":
     #print(f"Average angular error: {error[solver.mask].mean():.2f}°")
     grid_res = 512
     solver = SolverPInv.from_obj(
-        "quindrant.obj",
+        "fence.obj",
         angle_x=90.0,
         angle_y=0.0,
         angle_z=0.0,

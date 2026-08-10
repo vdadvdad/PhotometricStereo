@@ -209,27 +209,17 @@ class SolverZombieBVC(SolverZombie):
 
         # extract solution from evaluation points
         return self.get_solution_from_bvc_evaluation_points(evaluation_pts)
-    
-    def bvc_pipeline(self):
-        """Runs the zombie pipeline, similar to the demo.
 
-        Args:
-            None
-
-        Returns:
-            np.ndarray: array of depth map.
-        """
-        self._ensure_raster_matches_grid()
-        self.positions, self.indices, self.bounding_box = self.load_boundary_mesh() #load and process the .obj file
+    def _setup_and_run_bvc(self) -> np.ndarray:
+        """Load boundary geometry, build PDE queries, and run boundary value caching."""
+        self.positions, self.indices, self.bounding_box = self.load_boundary_mesh()
         self.pde = self.setup_pde()
-        # partition the boundary mesh into absorbing and reflecting boundary elements
         absorbing_boundary_positions, absorbing_boundary_indices,\
             reflecting_boundary_positions, reflecting_boundary_indices =\
                 self.partition_boundary_mesh()
         min_robin_coeff_values = zombie.FloatList([0] * len(reflecting_boundary_indices))
         max_robin_coeff_values = zombie.FloatList([0] * len(reflecting_boundary_indices))
 
-        # set up the geometric queries for the absorbing and reflecting boundary
         solve_double_sided = False
         # Handlers must outlive geometric_queries; their BVH backs the distance callbacks.
         self.geometric_queries, self.sdf_grid_for_absorbing_boundary,\
@@ -240,27 +230,87 @@ class SolverZombieBVC(SolverZombie):
                                         min_robin_coeff_values, max_robin_coeff_values,
                                         self.pde.are_robin_conditions_pure_neumann, solve_double_sided)
 
-        # create solve locations on a grid for this demo
-        self.output_config = {
-            "solutionFile": f"solutions/{self.object_type}/bvc.pfm",
-            "gridRes": 512,
-            "boundaryDistanceMask": 1e-4, # default is 1e-2
-            "saveDebug": False,
-            "saveColormapped": True,
-            "colormap": "turbo",
-            "colormapMinVal": 0.0,
-            "colormapMaxVal": 1.1
-        }
         self.solve_locations = self.create_grid_points()
         self.distance_info = self.compute_distance_info(self.geometric_queries)
+        return self.run_solver(absorbing_boundary_positions, absorbing_boundary_indices,
+                               reflecting_boundary_positions, reflecting_boundary_indices)
 
-        # run the solver
-        self.solver_type = "bvc" # bvc walk on stars
-        self.solver_config = {
-            "nWalks": 16384*8, #128 by default
+    def set_solver_config(self, config: dict):
+        self.solver_type = "bvc"
+        self.solver_config = config
+
+    def set_output_config(self, config: dict):
+        self.output_config = config
+
+    def bvc_pipeline(self) -> np.ndarray:
+        """Runs the BVC pipeline, mirroring the WoSt post-processing path.
+
+        Args:
+            None
+
+        Returns:
+            np.ndarray: array of depth map.
+        """
+        self._ensure_raster_matches_grid()
+        solution = self._setup_and_run_bvc()
+
+        cfg = self.output_config or {}
+        grid_values = self.create_grid_values(solution)
+        if bool(cfg.get("maskPocketPixels", False)):
+            grid_values = self._mask_pocket_pixels(grid_values)
+        # BVC source-only splats retain an additive plane gauge; remove it before
+        # display so min-max does not invent a false left/right gradient.
+        grid_values = self._gauge_fix_grid_values(grid_values)
+        if bool(cfg.get("warpOutputToImageFrame", True)):
+            grid_values = self.output_grid_to_image_frame(grid_values)
+        self.grid_values = grid_values
+        solution_file = cfg["solutionFile"]
+        self.save_image_buffer(solution_file, grid_values)
+        mesh_mask = np.isfinite(grid_values)
+        # Mesh XY uses pixel indices while the solution z is in world units;
+        # divide by the world-per-pixel factor so z is in pixel units too and
+        # the relief aspect ratio is metric without display rescaling.
+        MeshFromSolution(self.object_type).save_mesh(
+            depth=grid_values / self._grad_pixel_scale(),
+            mask=mesh_mask,
+            name="bvc_zombie.ply",
+            scale_for_display=bool(cfg.get("meshScaleForDisplay", True)),
+        )
+        return solution
+
+if __name__ == "__main__":
+    from photometric_stereo.examples_and_comparisons.gt_depth_checker import check_solver
+
+    object_list = ["crown.obj"]
+    angle_list = {
+        "quindrant.obj": (90.0, 0.0, 0.0),
+        "fence.obj": (90.0, 0.0, 0.0),
+        "jewel.obj": (90.0, 0.0, 0.0),
+        "camshaftBox.obj": (0.0, 45.0, 0.0),
+        "crown.obj": (0.0, 0.0, 0.0),
+    }
+
+    grid_res = 512
+    for object_type in object_list:
+        if angle_list.get(object_type) is not None:
+            angle_x, angle_y, angle_z = angle_list[object_type]
+        else:
+            angle_x, angle_y, angle_z = 0.0, 0.0, 0.0
+        solver = SolverZombieBVC.from_obj(
+            object_type,
+            angle_x=angle_x,
+            angle_y=angle_y,
+            angle_z=angle_z,
+            ignoreDivForBoundary=False,
+            raster_res=grid_res,
+            gradientSmoothing=0.0,
+            discontinuityBoundary="none",
+        )
+        solver.set_solver_config({
             "maxWalkLength": 1024,
-            "epsilonShellForAbsorbingBoundary": 1e-3,
-            "epsilonShellForReflectingBoundary": 1e-3,
+            "epsilonShellForAbsorbingBoundary": 1e-6,
+            "epsilonShellForReflectingBoundary": 1e-6,
+            "silhouettePrecision": 1e-3,
             "russianRouletteThreshold": 0.99,
             "splittingThreshold": 1.5,
             "ignoreAbsorbingBoundaryContribution": True,
@@ -269,26 +319,28 @@ class SolverZombieBVC(SolverZombie):
             # nearly flat and min-max display invents a left/right gradient).
             "ignoreReflectingBoundaryContribution": False,
             "ignoreSourceContribution": False,
-            "nWalksForCachedSolutionEstimates": 128*8,
-            "nWalksForCachedGradientEstimates": 640*8,
-            "domainCacheSize": 65536*8,
+            "terminateWalksAtWalls": True,
+            "zeroMeanSourcePerComponent": False,
+            "nWalksForCachedSolutionEstimates": 128 * 8,
+            "nWalksForCachedGradientEstimates": 640 * 8,
+            "domainCacheSize": 65536 * 8,
             "absorbingBoundaryCacheSize": 0,
-            "reflectingBoundaryCacheSize": 8192*8,
+            "reflectingBoundaryCacheSize": 8192 * 8,
             "regularizationForKernels": 0.0,
-        }
-        solution = self.run_solver(absorbing_boundary_positions, absorbing_boundary_indices, reflecting_boundary_positions, reflecting_boundary_indices)
-        
-        # save the solution to disk
-        grid_values = self.create_grid_values(solution)
-        grid_values = self._gauge_fix_grid_values(grid_values)
-        solution_file = self.output_config["solutionFile"]
-        self.save_image_buffer(solution_file, grid_values)
-        mesh_mask = np.isfinite(grid_values)
-        MeshFromSolution(self.object_type).save_mesh(
-            depth=grid_values, mask=mesh_mask, name="bvc_zombie.ply")
-        return solution
-    
-if __name__ == "__main__":
-    solver = SolverZombieBVC("bear", 1)
-    solver.load_custom_mesh("quindrant.obj")
-    solver.bvc_pipeline()
+        })
+        solver.set_output_config({
+            "solutionFile": f"solutions/{solver.object_type}/bvc.pfm",
+            "gridRes": grid_res,
+            "boundaryDistanceMask": 1e-6,
+            "pixelAlignedGrid": False,
+            "saveDebug": False,
+            "saveColormapped": True,
+            "colormap": "turbo",
+            "colormapMinVal": 0.0,
+            "colormapMaxVal": 1.1,
+            "maskPocketPixels": False,
+            "warpOutputToImageFrame": True,
+            "meshScaleForDisplay": False,
+        })
+        sol = solver.bvc_pipeline()
+        check_solver(solver, sol)
